@@ -1,0 +1,65 @@
+{{- /* service.yaml: the Services of each deployment: one per entry in its services list, plus sshd's own when sshd is enabled (README "Services and ports") */}}
+{{- /* full names given out so far, to catch two Services ending up with the same name */}}
+{{- $svcNames := list }}
+
+{{- /* loop over deployments; $dep is the current entry */}}
+{{- range $dep := .Values.deployments }}
+  {{- /* $name = the entry's name, whether written as a string or a map */}}
+  {{- $name := include "workshops.entryName" $dep }}
+  {{- /* $cfg = per-deployment settings; empty for plain-string entries */}}
+  {{- $cfg := dict }}
+
+  {{- /* if the entry is a map, use it as $cfg */}}
+  {{- if kindIs "map" $dep }}
+    {{- $cfg = $dep }}
+  {{- end }}
+  {{- /* $sshd = the deployment's sshd settings; $services = its Services, sshd's included (both worked out in _helpers.tpl, as in deployment.yaml) */}}
+  {{- $sshd := include "workshops.sshd" (dict "root" $ "cfg" $cfg "name" $name) | fromJson }}
+  {{- $services := (include "workshops.services" (dict "root" $ "cfg" $cfg "name" $name "sshd" $sshd) | fromJson).list }}
+  {{- /* $ctx = dict for the helper snippets: root context plus this item's name */}}
+  {{- $ctx := dict "root" $ "name" $name }}
+
+  {{- /* one Service per entry; $svc is the worked-out entry */}}
+  {{- range $svc := $services }}
+
+    {{- /* stop with an error if another Service already has this full name (e.g. a name pattern without {deployment} or {service}) */}}
+    {{- if has $svc.fullName $svcNames }}
+      {{- fail (printf "deployment %q: Service name %q is already used by another Service; set serviceName, or include {deployment} and {service} in serviceDefaults.name" $name $svc.fullName) }}
+    {{- end }}
+    {{- $svcNames = append $svcNames $svc.fullName }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  {{- /* the full name: <release>-<deployment>-<service> by default */}}
+  name: {{ $svc.fullName }}
+  labels:
+    {{- /* full label set, indented 4 */}}
+    {{- include "workshops.labels" $ctx | nindent 4 }}
+spec:
+  {{- /* ClusterIP / NodePort / LoadBalancer: the entry's type, else serviceDefaults.type */}}
+  type: {{ $svc.type }}
+    {{- /* only if there are any: extra node IPs this Service also accepts traffic on */}}
+    {{- with $svc.externalIPs }}
+  externalIPs:
+      {{- /* write the IP list as YAML, indented 4 */}}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+  selector:
+    {{- /* send traffic to pods carrying these labels, i.e. this deployment's pods */}}
+    {{- include "workshops.selectorLabels" $ctx | nindent 4 }}
+  ports:
+
+    {{- /* one per port; $p is the worked-out port */}}
+    {{- range $p := $svc.ports }}
+      {{- /* the port's name, e.g. http or ssh */}}
+    - name: {{ $p.name }}
+      {{- /* the port clients connect to */}}
+      port: {{ $p.port }}
+      {{- /* where the traffic goes inside the pod: the container port */}}
+      targetPort: {{ $p.containerPort }}
+      {{- /* TCP, UDP or SCTP */}}
+      protocol: {{ $p.protocol }}
+    {{- end }}
+  {{- end }}
+{{- end }}

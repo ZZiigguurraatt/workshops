@@ -1,0 +1,195 @@
+{{- /* network-policy.yaml: a Cilium egress policy for every deployment, plus an
+       optional namespace-wide safety net.
+
+       Every pod is default-deny for egress, so it reaches only what its own
+       policy allows. A per-deployment egress block adds allows, and the allows
+       union together:
+         egress.dns (default true)      -- DNS (UDP/TCP 53) to kube-dns
+         egress.internet (default true) -- the outside world (the internet)
+         egress.cluster (default false) -- other in-cluster pods (pod-to-pod):
+                                          false = none, true = all, or a list of
+                                          specific targets.
+       So by default a pod resolves names and reaches the internet but no other
+       pod. Ingress is left alone, so Services stay reachable.
+
+       Every policy carries an egress section -- a single empty rule (egress: - {})
+       when it allows nothing -- which puts the pod into Cilium default-deny egress;
+       the items are what it is allowed back. This is a long-standing Cilium idiom,
+       so no special minimum version is needed.
+
+       Note on enableDefaultDeny: having the egress section IS the default-deny
+       behavior -- the same as an explicit enableDefaultDeny: egress: true -- on
+       both old and new Cilium. We deliberately do NOT stamp enableDefaultDeny: true:
+       it would be redundant (an egress section already means default-deny) and the
+       field only exists on Cilium >= 1.16, so adding it would force that version
+       floor for no change in behavior. The field's real use is the inverse,
+       enableDefaultDeny: false (add allows WITHOUT default-deny), which old Cilium
+       can't express and which we never want here -- so skipping it keeps the chart
+       working on any Cilium version. README "Network egress". */}}
+{{- $d := .Values.deploymentDefaults }}
+{{- /* deploymentDefaults.egress is the base of every egress-block merge, so where set it must be a map
+       {dns, internet, kube-apiserver, currentRelease, currentNamespace, cluster, services}. Check the
+       RAW value with hasKey (not "| default dict"): a falsy old-style bool (egress: false / 0) would be
+       swallowed to {} by default and silently accepted, so it must be caught with the migration message
+       instead -- matching the deployment- and pvc-level guards below. */}}
+{{- if and (hasKey $d "egress") (not (kindIs "map" $d.egress)) }}
+  {{- fail (printf "deploymentDefaults.egress must be a map {dns, internet, kube-apiserver, currentRelease, currentNamespace, cluster, services}, not %v (the dns/egress/clusterEgress switches moved under an egress: block)" $d.egress) }}
+{{- end }}
+{{- /* pvcDefaults.init.egress is a middle layer of the init-Job egress merge, so where set it must be a
+       map too -- otherwise an old-style egress: false bool would be swallowed to {} and silently ignored
+       rather than caught with a migration message */}}
+{{- $pvcDefInit := ($.Values.pvcDefaults | default dict).init | default dict }}
+{{- if and (hasKey $pvcDefInit "egress") (not (kindIs "map" $pvcDefInit.egress)) }}
+  {{- fail (printf "pvcDefaults.init.egress must be a map {dns, internet, kube-apiserver, currentRelease, currentNamespace, cluster, services}, not %v (the dns/egress/clusterEgress switches moved under an egress: block)" $pvcDefInit.egress) }}
+{{- end }}
+
+{{- /* all deployment names, so an egress.cluster deployment-form target can be validated against a
+       real deployment -- a typo would otherwise render a selector matching nothing (a silently
+       inert allow) */}}
+{{- $deployNames := list }}
+{{- range $dep := .Values.deployments }}
+  {{- $depName := include "workshops.entryName" $dep }}
+  {{- /* reserve the "-pvc-init" suffix on deployment names: a deployment named <pvc>-pvc-init would
+         render the egress policy <release>-<pvc>-pvc-init-egress, byte-identical to the init-Job
+         egress policy of a PVC named <pvc> -- two CiliumNetworkPolicy objects with the same
+         metadata.name (helm install fails; a raw apply silently overwrites one). No real workload is
+         named this, so forbid it and the two policy-name spaces can't overlap. */}}
+  {{- if hasSuffix "-pvc-init" $depName }}
+    {{- fail (printf "deployment %q: a deployment name must not end in \"-pvc-init\" -- that suffix is reserved for per-PVC init-Job egress policies (<release>-<pvc>-pvc-init-egress), which it would collide with; rename the deployment" $depName) }}
+  {{- end }}
+  {{- $deployNames = append $deployNames $depName }}
+{{- end }}
+
+{{- /* DNS target for the dns: true allow -- configurable via networkPolicy.dns (namespace +
+       matchLabels), defaulting to kube-dns in kube-system. Port is always 53 UDP/TCP. */}}
+{{- $npDns := (.Values.networkPolicy | default dict).dns | default dict }}
+{{- $dnsNs := $npDns.namespace | default "kube-system" }}
+{{- $dnsLabels := $npDns.matchLabels | default (dict "k8s-app" "kube-dns") }}
+{{- /* port for egress.kube-apiserver (networkPolicy.apiserverPort); 6443 by default (shipped in
+       values.yaml), "" / null / 0 = any port. Passed to egressRules via egressPolicy. */}}
+{{- $apiserverPort := (.Values.networkPolicy | default dict).apiserverPort }}
+{{- /* where set to a non-any value it must be a whole number 1-65535; gate on the STRING form so a
+       non-numeric typo (e.g. "https") is caught here rather than coerced by int() to 0 -> fail-open */}}
+{{- if and $apiserverPort (ne (toString $apiserverPort) "0") }}
+  {{- if not (regexMatch "^[1-9][0-9]*$" (toString $apiserverPort)) }}
+    {{- fail (printf "networkPolicy.apiserverPort must be a whole number 1-65535 with no leading zero, or \"\"/null/0 for any port, not %v" $apiserverPort) }}
+  {{- else if or (lt (int $apiserverPort) 1) (gt (int $apiserverPort) 65535) }}
+    {{- fail (printf "networkPolicy.apiserverPort %v is out of range; must be 1-65535 (or \"\"/null/0 for any port)" $apiserverPort) }}
+  {{- end }}
+{{- end }}
+{{- if not (kindIs "string" $dnsNs) }}
+  {{- fail (printf "networkPolicy.dns.namespace must be a string, not %v" $dnsNs) }}
+{{- end }}
+{{- if not (kindIs "map" $dnsLabels) }}
+  {{- fail (printf "networkPolicy.dns.matchLabels must be a map {key: value}, not %v" $dnsLabels) }}
+{{- end }}
+{{- range $k, $v := $dnsLabels }}
+  {{- if not (kindIs "string" $v) }}
+    {{- fail (printf "networkPolicy.dns.matchLabels value for %q must be a quoted string (YAML coerces unquoted numbers/booleans)" $k) }}
+  {{- end }}
+{{- end }}
+
+{{- /* The safety net: one namespace-wide policy that puts EVERY pod into
+       default-deny egress without allowing anything. The per-deployment policies'
+       allows union in on top, so this never overrides them -- it is default-deny
+       ENABLEMENT, not an egressDeny rule (a deny rule WOULD override allows). Its
+       job is fail-closed: a pod with no per-deployment policy, or one that failed
+       to render, is left with no egress at all -- DNS included -- so you can tell
+       the per-deployment policies are the thing granting access. It selects every
+       pod in the namespace, so give the chart its own namespace. */}}
+{{- /* resolve the safety-net switch without dig (dig can't take .Values, whose type is not a plain map); default ON so an absent key fails closed, and honor an explicit false */}}
+{{- $np := .Values.networkPolicy | default dict }}
+{{- $safetyNet := true }}
+{{- if hasKey $np "safetyNet" }}
+  {{- /* must be a real bool: a null (safetyNet: ~) or a non-bool would otherwise silently disable
+         this fail-closed backstop. Fail clearly instead of guessing. */}}
+  {{- if not (kindIs "bool" $np.safetyNet) }}
+    {{- fail (printf "networkPolicy.safetyNet must be true or false, not %v" $np.safetyNet) }}
+  {{- end }}
+  {{- $safetyNet = $np.safetyNet }}
+{{- end }}
+{{- if $safetyNet }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "workshops.resourceName" (dict "root" $ "name" "safety-net") }}
+  labels:
+  {{- include "workshops.labels" (dict "root" $ "name" "safety-net") | nindent 4 }}
+spec:
+  {{- /* every pod in the namespace */}}
+  endpointSelector: {}
+  {{- /* deny all egress, allow nothing: a single empty egress rule (egress: - {}) puts every pod
+         into Cilium default-deny egress while allowing no destination. The empty-OBJECT form is
+         required -- egress: [] (an empty LIST) does NOT trigger default-deny, so Cilium would leave
+         egress wide open (fail-open). No ingress section, so ingress is left alone and Services stay
+         reachable. The per-deployment policies' allows union on top (Cilium unions allows across
+         every policy that selects a pod). */}}
+  egress:
+    # deny-all floor: in Cilium "- {}" denies all egress (a plain k8s NetworkPolicy would ALLOW-all here). README "Network egress".
+    - {}
+{{- end }}
+
+{{- /* one egress policy per deployment entry (a plain string or a map) */}}
+{{- range $dep := .Values.deployments }}
+  {{- $name := include "workshops.entryName" $dep }}
+  {{- $cfg := dict }}
+  {{- if kindIs "map" $dep }}
+    {{- $cfg = $dep }}
+  {{- end }}
+
+  {{- /* the egress block (dns/internet/cluster): the entry's egress merged OVER deploymentDefaults.egress
+         (betterMerge2 -- a partial override inherits the rest; a per-key {} / null clears/removes). The
+         key TYPES are validated inside workshops.egressRules (below), so the per-deployment and per-PVC
+         init policies share one set of checks and error messages. */}}
+  {{- if and (hasKey $cfg "egress") (not (kindIs "map" $cfg.egress)) }}
+    {{- fail (printf "deployment %q: egress must be a map {dns, internet, kube-apiserver, currentRelease, currentNamespace, cluster, services}, not %v (the dns/egress/clusterEgress switches moved under an egress: block)" $name $cfg.egress) }}
+  {{- end }}
+  {{- $eg := (include "workshops.betterMerge2" (list ($d.egress | default dict) ($cfg.egress | default dict))) | fromYaml }}
+  {{- $ctx := dict "root" $ "name" $name }}
+  {{- /* <release>-<name>-egress, selecting this deployment's pods; floor + allows via egressRules */}}
+  {{- include "workshops.egressPolicy" (dict "root" $ "ctx" $ctx "policyName" (printf "%s-egress" (include "workshops.resourceName" $ctx)) "nameWhat" "egress policy" "egressWhat" (printf "deployment %q" $name) "egress" $eg "deployNames" $deployNames "dnsNs" $dnsNs "dnsLabels" $dnsLabels "apiserverPort" $apiserverPort) }}
+{{- end }}
+
+{{- /* per-PVC init-Job egress. An init-Job pod sets up a PVC the first time (init.script /
+       init.chown) and carries no per-deployment policy, so under the safety net its init.script would
+       get no egress at all. Give each init-PVC its own egress policy, selecting just that PVC's
+       init-Job pods (init-job.yaml marks them app.kubernetes.io/component: pvc-init alongside the pvc
+       name). Its allows default to deploymentDefaults.egress -- enough for an init.script to resolve
+       names and reach the internet (apt / curl / git clone) by default -- a site-wide init default can
+       be set in pvcDefaults.init.egress, and a PVC can override under init.egress.{dns,internet,cluster},
+       so one PVC's init can be sealed, or allowed pod-to-pod, without touching the others. The deny-all
+       floor and the allow rendering are shared with the per-deployment policies (workshops.egressRules). */}}
+{{- range $pvc := .Values.pvcs }}
+  {{- if kindIs "map" $pvc }}
+    {{- $name := include "workshops.entryName" $pvc }}
+    {{- $init := $pvc.init | default dict }}
+    {{- /* $chown as text, to decide -- the same way init-job.yaml does -- whether this PVC has an init
+           Job at all; only a PVC with an init.script or init.chown gets a Job, and so needs a policy */}}
+    {{- $chown := "" }}
+    {{- if $init.chown }}
+      {{- $chown = toString $init.chown }}
+    {{- end }}
+    {{- if or $init.script $chown }}
+      {{- /* the init egress block resolves over THREE layers, lowest to highest precedence:
+             deploymentDefaults.egress -> pvcDefaults.init.egress -> this pvc's own init.egress
+             (a betterMerge2 chain -- a partial override inherits the rest). So by default an init Job
+             gets the same egress a normal pod does, a site-wide init default can be set in
+             pvcDefaults.init.egress, and a PVC can override under init.egress. The emit-gate above stays
+             on the raw entry init ($init), so it matches init-job.yaml's gate exactly -- pvcDefaults can
+             never conjure (or suppress) an init Job. */}}
+      {{- /* same migration guard as the deployment level: a non-map init.egress (e.g. an old-style
+             egress: false bool) is caught here rather than swallowed to {} and silently inherited */}}
+      {{- if and (hasKey $init "egress") (not (kindIs "map" $init.egress)) }}
+        {{- fail (printf "pvc %q: init.egress must be a map {dns, internet, kube-apiserver, currentRelease, currentNamespace, cluster, services}, not %v (the dns/egress/clusterEgress switches moved under an egress: block)" $name $init.egress) }}
+      {{- end }}
+      {{- $pvcDefEg := (($.Values.pvcDefaults | default dict).init | default dict).egress | default dict }}
+      {{- $eg := (include "workshops.betterMerge2" (list ($d.egress | default dict) $pvcDefEg)) | fromYaml }}
+      {{- $eg = (include "workshops.betterMerge2" (list $eg ($init.egress | default dict))) | fromYaml }}
+      {{- $ctx := dict "root" $ "name" $name }}
+      {{- /* <release>-<pvc>-pvc-init-egress, selecting just this PVC's init-Job pods (its name labels +
+             the pvc-init component marker, so a deployment sharing the pvc's name is not caught) */}}
+      {{- include "workshops.egressPolicy" (dict "root" $ "ctx" $ctx "policyName" (printf "%s-pvc-init-egress" (include "workshops.resourceName" $ctx)) "nameWhat" "init-Job egress policy" "egressWhat" (printf "pvc %q init" $name) "egress" $eg "component" "pvc-init" "deployNames" $deployNames "dnsNs" $dnsNs "dnsLabels" $dnsLabels "apiserverPort" $apiserverPort) }}
+    {{- end }}
+  {{- end }}
+{{- end }}

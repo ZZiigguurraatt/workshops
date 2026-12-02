@@ -1,0 +1,99 @@
+{{- /* deletion-protection.yaml: an admission policy that refuses deleting any namespace, PVC or PV carrying the protect label. Cluster-wide; created only when deletionProtection.enabled */}}
+
+{{- /* only when switched on */}}
+{{- if .Values.deletionProtection.enabled }}
+  {{- /* $key = the label key the policy looks for, e.g. workshops/protect; the value must be "true" */}}
+  {{- $key := .Values.deletionProtection.label }}
+  {{- /* $key is interpolated into the policy's CEL expression as a string literal ('<key>') AND used as
+         a label key, so validate it is a valid Kubernetes label key (an optional DNS-subdomain prefix,
+         then '/', then a name of letters/digits/'-'/'_'/'.' starting and ending alphanumeric). This
+         rejects a stray character -- a single quote would break the CEL, anything invalid would render a
+         label the API server refuses. Name part <= 63 chars, whole key <= 253 (the k8s limits). */}}
+  {{- if not (kindIs "string" $key) }}
+    {{- fail (printf "deletionProtection.label must be text, got %v (YAML reads unquoted on/off/yes/no/true/false as non-text, so quote it)" $key) }}
+  {{- end }}
+  {{- if not (regexMatch "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$" $key) }}
+    {{- fail (printf "deletionProtection.label %q is not a valid Kubernetes label key: an optional dns-subdomain prefix and '/', then a name of letters, digits, '-', '_' and '.' starting and ending with a letter or digit" $key) }}
+  {{- end }}
+  {{- $keyName := last (splitList "/" $key) }}
+  {{- if gt (len $keyName) 63 }}
+    {{- fail (printf "deletionProtection.label name part %q is %d characters; must be 63 or fewer" $keyName (len $keyName)) }}
+  {{- end }}
+  {{- if gt (len $key) 253 }}
+    {{- fail (printf "deletionProtection.label %q is %d characters; must be 253 or fewer" $key (len $key)) }}
+  {{- end }}
+  {{- /* $name = the name of the policy and its binding */}}
+  {{- $name := .Values.deletionProtection.name }}
+  {{- /* deletionProtection.resources (a flat, core/v1-only list) moved to resourceRules so kinds
+         outside core/v1 can be protected; catch the old key with a migration message */}}
+  {{- if hasKey .Values.deletionProtection "resources" }}
+    {{- fail "deletionProtection.resources moved to deletionProtection.resourceRules -- a list of {apiGroups, apiVersions, resources} rules (one per API group). The old core/v1 default is now: resourceRules: [{apiGroups: [\"\"], apiVersions: [\"v1\"], resources: [namespaces, persistentvolumeclaims, persistentvolumes]}]" }}
+  {{- end }}
+  {{- if not (and (kindIs "slice" .Values.deletionProtection.resourceRules) .Values.deletionProtection.resourceRules) }}
+    {{- fail "deletionProtection.resourceRules must be a non-empty list of {apiGroups, apiVersions, resources} rules" }}
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  {{- /* cluster-wide objects: the name is used exactly as written */}}
+  name: {{ $name }}
+  labels:
+  {{- /* full label set, indented 4 */}}
+  {{- include "cluster-settings.labels" $ | nindent 4 }}
+
+  {{- /* keep: helm uninstall leaves the policy in place, so protection survives it */}}
+  {{- if .Values.keep }}
+  annotations:
+    {{- include "cluster-settings.keepAnnotation" $ | nindent 4 }}
+  {{- end }}
+spec:
+  {{- /* if the policy can't be evaluated, refuse rather than allow */}}
+  failurePolicy: Fail
+  matchConstraints:
+    {{- /* one rule per API group (resourceRules is a list, so protected kinds can span groups).
+           operations is always DELETE (the policy's whole job); apiGroups/apiVersions/resources come
+           from values, defaulting to the core/v1 group (namespaces, PVCs, PVs). */}}
+    resourceRules:
+  {{- range $i, $rule := .Values.deletionProtection.resourceRules }}
+    {{- if not (kindIs "map" $rule) }}
+      {{- fail (printf "deletionProtection.resourceRules[%d] must be a map {apiGroups, apiVersions, resources}, not %v" $i $rule) }}
+    {{- end }}
+    {{- range $k := list "apiGroups" "apiVersions" "resources" }}
+      {{- if not (kindIs "slice" (index $rule $k)) }}
+        {{- fail (printf "deletionProtection.resourceRules[%d].%s must be a list, not %v" $i $k (index $rule $k)) }}
+      {{- end }}
+    {{- end }}
+      - apiGroups: {{ $rule.apiGroups | toJson }}
+        apiVersions: {{ $rule.apiVersions | toJson }}
+        operations: ["DELETE"]
+        resources: {{ $rule.resources | toJson }}
+  {{- end }}
+  validations:
+    {{- /* allow the delete unless the object being deleted has the label set to "true" */}}
+    - expression: >-
+        !has(oldObject.metadata.labels) ||
+        !('{{ $key }}' in oldObject.metadata.labels) ||
+        oldObject.metadata.labels['{{ $key }}'] != 'true'
+      {{- /* what kubectl shows when a delete is refused */}}
+      message: {{ printf "protected: remove the %s label before deleting" $key | quote }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+  {{- /* full label set, indented 4 */}}
+  {{- include "cluster-settings.labels" $ | nindent 4 }}
+
+  {{- /* keep: helm uninstall leaves the binding in place too; without it the policy does nothing */}}
+  {{- if .Values.keep }}
+  annotations:
+    {{- include "cluster-settings.keepAnnotation" $ | nindent 4 }}
+  {{- end }}
+spec:
+  {{- /* the policy above */}}
+  policyName: {{ $name }}
+  {{- /* Deny: refuse the delete (Warn or Audit would only report it) */}}
+  validationActions: [Deny]
+{{- end }}

@@ -1,0 +1,100 @@
+{{- /* pvc.yaml: one PersistentVolumeClaim per entry in .Values.pvcs */}}
+
+{{- /* every pvc needs a unique name, or two PVCs share a metadata.name and the install fails */}}
+{{- include "workshops.assertUniqueNames" (dict "items" .Values.pvcs "kind" "pvc") }}
+
+{{- /* loop over pvcs; $pvc is the current entry (string or map) */}}
+{{- range $pvc := .Values.pvcs }}
+  {{- /* $name = the entry's name */}}
+  {{- $name := include "workshops.entryName" $pvc }}
+  {{- /* $cfg = per-pvc settings; empty for plain-string entries */}}
+  {{- $cfg := dict }}
+
+  {{- /* if the entry is a map, use it as $cfg */}}
+  {{- if kindIs "map" $pvc }}
+    {{- $cfg = $pvc }}
+  {{- end }}
+  {{- /* $p = entry merged over pvcDefaults with betterMerge2, so an entry's explicit falsy field (e.g. storageClassName: "" meaning cluster default, or no-class static bind for localPath) wins over a non-empty default -- plain merge would silently drop it. betterMerge2 copies the defaults internally, so values.yaml is never modified. */}}
+  {{- $p := (include "workshops.betterMerge2" (list $.Values.pvcDefaults $cfg)) | fromYaml }}
+  {{- /* site-wide PVC defaults (empty dict if the whole block is absent) */}}
+  {{- $pvcDefaults := $.Values.pvcDefaults | default dict }}
+  {{- /* $keep = whether Helm leaves this PVC in place on uninstall, or when it's removed from your values. Resolution: the entry's own keep, else pvcDefaults.keep, else true -- the safe default, a PVC is kept unless you opt out. hasKey at each level (not `| default`) so an explicit keep: false is honored, not swallowed as a falsy value. */}}
+  {{- $keep := true }}
+  {{- if hasKey $pvcDefaults "keep" }}
+    {{- $keep = $pvcDefaults.keep }}
+  {{- end }}
+  {{- if hasKey $cfg "keep" }}
+    {{- $keep = $cfg.keep }}
+  {{- end }}
+  {{- /* $protect = whether this PVC gets the workshops/protect label, which a deletion-blocking admission policy looks for. Resolution: the entry's own protect, else pvcDefaults.protect, else true -- the safe default. A keep: false PVC must resolve to protect: false, or the guard below fails the install (README "Protecting PVCs from deletion"). */}}
+  {{- $protect := true }}
+  {{- if hasKey $pvcDefaults "protect" }}
+    {{- $protect = $pvcDefaults.protect }}
+  {{- end }}
+  {{- if hasKey $cfg "protect" }}
+    {{- $protect = $cfg.protect }}
+  {{- end }}
+
+  {{- /* a PVC Helm may delete can't also be protected: the policy would refuse Helm's
+         delete and make helm uninstall (or an upgrade that drops the PVC) fail partway,
+         leaving the release half-removed. So a keep: false PVC must have protect turned
+         off -- whether protect: true came from the entry or from pvcDefaults, stop with
+         an error rather than quietly drop the workshops/protect label, so an unprotected
+         PVC is always something you asked for. */}}
+  {{- if and (not $keep) $protect }}
+    {{- fail (printf "pvc %q has keep: false but protect is true (set on the entry or in pvcDefaults). A PVC Helm may delete can't also be protected, or the policy would refuse Helm's own delete and make helm uninstall fail. Set protect: false on this PVC, or keep: true." $name) }}
+  {{- end }}
+  {{- /* $annotations = the merged annotations, plus Helm's helm.sh/resource-policy: keep annotation (copy, so values.yaml is never modified) */}}
+  {{- $annotations := deepCopy ($p.annotations | default dict) }}
+
+  {{- /* keep: add the helm.sh/resource-policy: keep annotation Helm checks before deleting anything */}}
+  {{- if $keep }}
+    {{- $_ := set $annotations "helm.sh/resource-policy" "keep" }}
+  {{- end }}
+  {{- /* $ctx = dict for the helper snippets */}}
+  {{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  {{- /* <release>-<name>; deployment.yaml builds claimName the same way */}}
+  name: {{ include "workshops.resourceName" $ctx }}
+  labels:
+  {{- /* full label set, indented 4 */}}
+  {{- include "workshops.labels" $ctx | nindent 4 }}
+
+  {{- /* protect: the workshops/protect label the deletion-blocking policy looks for (deletionProtection.label; must
+         match cluster-settings' deletionProtection.label) */}}
+  {{- if $protect }}
+    {{ ($.Values.deletionProtection | default dict).label | default "workshops/protect" }}: "true"
+  {{- end }}
+  {{- /* annotations only if there are any (the helm.sh/resource-policy: keep annotation included) */}}
+  {{- with $annotations }}
+  annotations:
+    {{- /* write the annotations map as YAML, indented 4 */}}
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes:
+  {{- /* write the accessModes list as YAML, indented 4 */}}
+  {{- toYaml $p.accessModes | nindent 4 }}
+
+  {{- /* PVC backed by this chart's local-path PV? */}}
+  {{- if $cfg.localPath }}
+  {{- /* bind to this chart's PV; explicit class (even "") stops dynamic provisioning */}}
+  {{- /* always written, quoted, so an empty class shows as "" instead of being left out */}}
+  storageClassName: {{ $p.storageClassName | quote }}
+  {{- /* bind directly to the PV that pv.yaml creates, by its exact name */}}
+  volumeName: {{ include "workshops.pvName" $ctx }}
+  {{- /* otherwise: a normal, dynamically provisioned PVC */}}
+  {{- else }}
+    {{- /* write storageClassName only if one is set; left out = cluster default class */}}
+    {{- with $p.storageClassName }}
+  storageClassName: {{ . }}
+    {{- end }}
+  {{- end }}
+  resources:
+    requests:
+      {{- /* requested size, e.g. 1Gi */}}
+      storage: {{ $p.size }}
+{{- end }}

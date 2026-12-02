@@ -1,0 +1,40 @@
+{{- /* configmap.yaml: one ConfigMap per entry in .Values.configMaps */}}
+
+{{- /* every configMap needs a unique name, or two share a metadata.name and the install fails */}}
+{{- include "workshops.assertUniqueNames" (dict "items" .Values.configMaps "kind" "configMap") }}
+
+{{- /* loop over configMaps; $cm is the current entry */}}
+{{- range $cm := .Values.configMaps }}
+  {{- /* $name = the entry's name */}}
+  {{- $name := include "workshops.entryName" $cm }}
+
+  {{- /* a ConfigMap needs its files (data), so a plain name isn't enough */}}
+  {{- if not (kindIs "map" $cm) }}
+    {{- fail (printf "configMap %q needs data: write it as a map {name, data}" $name) }}
+  {{- end }}
+  {{- /* $c = the entry merged over configMapDefaults with betterMerge2, so an entry's explicit falsy field wins over a non-empty default -- plain merge would drop it; betterMerge2 copies the defaults internally, so values.yaml is never modified */}}
+  {{- $c := (include "workshops.betterMerge2" (list ($.Values.configMapDefaults | default dict) $cm)) | fromYaml }}
+  {{- /* $ctx = dict for the helper snippets */}}
+  {{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  {{- /* <release>-<name>; deployment.yaml builds the same name when mounting it */}}
+  name: {{ include "workshops.resourceName" $ctx }}
+  labels:
+  {{- /* full label set, indented 4 */}}
+  {{- include "workshops.labels" $ctx | nindent 4 }}
+  {{- /* annotations only if there are any */}}
+  {{- with $c.annotations }}
+  annotations:
+    {{- /* write the annotations map as YAML, indented 4 */}}
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- /* the files: file name -> contents; multi-line contents come out as | blocks */}}
+  {{- with $c.data }}
+data:
+    {{- /* write the files map as YAML, indented 2 */}}
+    {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end }}

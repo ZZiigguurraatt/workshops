@@ -1,0 +1,793 @@
+{{- /* deployment.yaml: one Deployment per entry in .Values.deployments */}}
+{{- /* every deployment needs a unique name, or two share a metadata.name and the install fails */}}
+{{- include "workshops.assertUniqueNames" (dict "items" .Values.deployments "kind" "deployment") }}
+{{- /* shortcut: $d = the deploymentDefaults block from values.yaml */}}
+{{- $d := .Values.deploymentDefaults }}
+{{- /* start an empty list that will hold every PVC name, for validating mounts later */}}
+{{- $allPvcs := list }}
+{{- /* $pvcByName = each pvc's settings looked up by name, so a mount can find its pvc's init.script */}}
+{{- $pvcByName := dict }}
+
+{{- /* loop over pvcs; for each entry (string or map) record its name in $allPvcs and its settings in $pvcByName */}}
+{{- range .Values.pvcs }}
+  {{- $allPvcs = append $allPvcs (include "workshops.entryName" .) }}
+  {{- /* plain-string entries have no settings, so they get an empty dict */}}
+  {{- $pvcCfg := dict }}
+
+  {{- /* if the entry is a map, store the map itself */}}
+  {{- if kindIs "map" . }}
+    {{- $pvcCfg = . }}
+  {{- end }}
+  {{- /* file the settings under the pvc's name; assigning to $_ discards set's return value */}}
+  {{- $_ := set $pvcByName (include "workshops.entryName" .) $pvcCfg }}
+{{- end }}
+{{- /* $mounters = the per-PVC mounter map (workshops.pvcMounters): the inverse of every deployment's
+       mounts. Computed once here so its cross-deployment checks -- the group guard (a PVC's
+       non-root mounters must share one runAsUser) and the ReadWriteOnce nodeSelector agreement --
+       run once for the whole release; also used to derive an init.chown: true target. */}}
+{{- $mounters := include "workshops.pvcMounters" (dict "root" $) | fromJson }}
+{{- /* $files = the configMaps and secrets this chart creates, by kind then name: {keys: file names, content: for the checksum} */}}
+{{- $files := dict "configMap" (dict) "secret" (dict) }}
+
+{{- /* loop over configMaps; plain-string entries are skipped here (configmap.yaml reports them) */}}
+{{- range .Values.configMaps }}
+
+  {{- /* only map entries have data */}}
+  {{- if kindIs "map" . }}
+    {{- /* $data = its files: name -> contents */}}
+    {{- $data := .data | default dict }}
+    {{- /* file its file names and contents under its name */}}
+    {{- $_ := set $files.configMap (include "workshops.entryName" .) (dict "keys" (keys $data) "content" $data) }}
+  {{- end }}
+{{- end }}
+
+{{- /* loop over secrets, the same way */}}
+{{- range .Values.secrets }}
+
+  {{- /* only map entries have data */}}
+  {{- if kindIs "map" . }}
+    {{- /* a secret's files can be in stringData (plain text) and/or data (base64) */}}
+    {{- $sd := .stringData | default dict }}
+    {{- $bd := .data | default dict }}
+    {{- /* file its file names (from both) and contents under its name */}}
+    {{- $_ := set $files.secret (include "workshops.entryName" .) (dict "keys" (concat (keys $sd) (keys $bd) | uniq) "content" (dict "stringData" $sd "data" $bd)) }}
+  {{- end }}
+{{- end }}
+
+{{- /* $defImg = a copy of deploymentDefaults.image {repository, tag, digest, pullPolicy} (copy so values.yaml is never modified) */}}
+{{- $defImg := deepCopy ($d.image | default dict) }}
+
+{{- /* the image is always a map; a full "repo:tag" goes in its repository field */}}
+{{- if not (kindIs "map" $defImg) }}
+  {{- fail "deploymentDefaults.image must be a map: write a full \"repo:tag\" as image: {repository: \"repo:tag\"}" }}
+{{- end }}
+
+{{- /* loop over deployments; $dep is the current entry, and everything down to the final end repeats per entry */}}
+{{- range $dep := .Values.deployments }}
+  {{- /* $name = the entry's name, whether it was written as a string or a map */}}
+  {{- $name := include "workshops.entryName" $dep }}
+  {{- /* $cfg = the entry's per-deployment settings; start empty so plain-string entries have no overrides */}}
+  {{- $cfg := dict }}
+
+  {{- /* if the entry is a map, use it as $cfg (so $cfg.port, $cfg.image etc. work) */}}
+  {{- if kindIs "map" $dep }}
+    {{- $cfg = $dep }}
+  {{- end }}
+  {{- /* $merged = the entry merged OVER deploymentDefaults (betterMerge2): ONE merge resolves every
+         per-deployment setting, so the reads below are $merged.<key> instead of per-key hasKey ladders.
+         Maps deep-merge (an entry inherits the default's other keys), {} clears a map, a null
+         value removes a key; scalars and lists are the entry's when set, else the default. The
+         validations still run, on $merged. (Named $merged, not $m -- $m is a mount loop variable below.) */}}
+  {{- $merged := (include "workshops.betterMerge2" (list $d $cfg)) | fromYaml }}
+  {{- /* $rawMounts = the pvcs this deployment mounts: the entry's pvcs, else deploymentDefaults.pvcs
+         (a list -- so the entry's, including [] to mount none, replaces the default) */}}
+  {{- $rawMounts := $merged.pvcs | default list }}
+  {{- /* default mount point folder, without a trailing slash */}}
+  {{- $mountBase := trimSuffix "/" ($d.mountPathBase | default "/media") }}
+  {{- /* $mounts = every mount as a full map {name, mountPath, ...}; built below */}}
+  {{- $mounts := list }}
+
+  {{- /* pvc names seen so far, to reject the same PVC listed twice (which would render duplicate
+         volumes and wait-init containers that Kubernetes rejects at apply) */}}
+  {{- $mountNames := list }}
+
+  {{- /* a mount can be a plain pvc name or a map; turn each into a map with mountPath filled in */}}
+  {{- range $rm := $rawMounts }}
+    {{- /* start from just the name (checks that a map entry has one) */}}
+    {{- $mm := dict "name" (include "workshops.entryName" $rm) }}
+
+    {{- /* a map entry keeps all its fields; copy it so values.yaml is never modified */}}
+    {{- if kindIs "map" $rm }}
+      {{- $mm = deepCopy $rm }}
+    {{- end }}
+    {{- /* the same PVC listed twice would make duplicate volumes and wait-init-<pvc> containers,
+           which the API server rejects at apply; stop with a clear error here, like configMaps
+           and secrets do when listed twice */}}
+    {{- if has $mm.name $mountNames }}
+      {{- fail (printf "deployment %q mounts pvc %q more than once; a PVC can be mounted only once per deployment" $name $mm.name) }}
+    {{- end }}
+    {{- $mountNames = append $mountNames $mm.name }}
+    {{- /* no mountPath given: <mountPathBase>/<pvc name>, e.g. /media/home */}}
+    {{- $_ := set $mm "mountPath" ($mm.mountPath | default (printf "%s/%s" $mountBase $mm.name)) }}
+    {{- $mounts = append $mounts $mm }}
+  {{- end }}
+  {{- /* $sshd = this deployment's sshd settings: the entry's sshd block over deploymentDefaults.sshd, plus home, port and the ConfigMap's name (README "sshd") */}}
+  {{- $sshd := include "workshops.sshd" (dict "root" $ "cfg" $cfg "name" $name) | fromJson }}
+
+  {{- /* sshd on: check its settings (the users were checked in workshops.sshd), then mount the users' home folder volumes */}}
+  {{- if $sshd.enabled }}
+
+    {{- /* sshd needs its host key: the name of the Secret holding ssh_host_ed25519_key */}}
+    {{- if not $sshd.hostKeySecret }}
+      {{- fail (printf "deployment %q: sshd needs sshd.hostKeySecret, the name of the Secret holding ssh_host_ed25519_key (README \"Host key\"), or sshd.enabled: false" $name) }}
+    {{- end }}
+
+    {{- /* each user with a home folder volume: mount it at their home, unless the deployment already mounts that PVC or something at that path */}}
+    {{- range $u := $sshd.users }}
+
+      {{- /* only users with a homePVC */}}
+      {{- if $u.homePVC }}
+        {{- $haveHome := false }}
+
+        {{- /* look through the mounts so far */}}
+        {{- range $m := $mounts }}
+
+          {{- /* same PVC, or same path: keep the existing mount */}}
+          {{- if or (eq $m.name $u.homePVC) (eq $m.mountPath $u.home) }}
+            {{- $haveHome = true }}
+          {{- end }}
+        {{- end }}
+
+        {{- /* not mounted yet: add it */}}
+        {{- if not $haveHome }}
+          {{- $mounts = append $mounts (dict "name" $u.homePVC "mountPath" $u.home) }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- /* $replicas = the merged value (the entry's, else the default) */}}
+  {{- $replicas := $merged.replicas }}
+  {{- /* $resources = the merged resources (from $merged): a non-empty partial override inherits the
+         default's other keys -- an entry that sets only requests.cpu keeps the default's limits --
+         resources: {} clears the default, and resources: {key: null} removes one key. With the
+         shipped default of {} there is nothing to inherit, so this only differs once
+         deploymentDefaults.resources is non-empty. */}}
+  {{- $resources := $merged.resources | default dict }}
+  {{- /* $timezone = the merged value; "" (or null) turns it off (README "Time zone") */}}
+  {{- $timezone := $merged.timezone | default "" }}
+  {{- /* $nodeSelector = the merged nodeSelector (from $merged): a partial override inherits the default's
+         other labels; nodeSelector: {} clears it, {label: null} removes one */}}
+  {{- $nodeSelector := $merged.nodeSelector | default dict }}
+  {{- /* automountServiceAccountToken: the merged value (deploymentDefaults ships false, since these
+         workspace pods don't use the Kubernetes API, so they shouldn't mount the token); must be a real
+         bool. */}}
+  {{- $automountSA := $merged.automountServiceAccountToken | default false }}
+  {{- if not (kindIs "bool" $automountSA) }}
+    {{- fail (printf "deployment %q: automountServiceAccountToken must be true or false, not %v" $name $automountSA) }}
+  {{- end }}
+  {{- /* the entry's image must be a map too (deploymentDefaults.image was checked once above) */}}
+  {{- if and (hasKey $cfg "image") (not (kindIs "map" $cfg.image)) }}
+    {{- fail (printf "deployment %q: image must be a map: write a full \"repo:tag\" as image: {repository: \"repo:tag\"}" $name) }}
+  {{- end }}
+  {{- /* $img = the merged image ($merged deep-merged the entry's image fields over deploymentDefaults.image,
+         so e.g. an entry's image.tag wins while image.repository is inherited) */}}
+  {{- $img := $merged.image | default dict }}
+  {{- /* $base = the repository, taken apart below into name, tag and digest */}}
+  {{- $base := toString ($img.repository | default "") }}
+
+  {{- /* stop if there is no repository anywhere */}}
+  {{- if not $base }}
+    {{- fail (printf "deployment %q: no image (set image.repository here or in deploymentDefaults.image)" $name) }}
+  {{- end }}
+  {{- /* $repoDigest = a digest written in the repository, e.g. app@sha256:abc */}}
+  {{- $repoDigest := "" }}
+
+  {{- /* split off everything after "@" */}}
+  {{- if contains "@" $base }}
+    {{- $repoDigest = last (splitList "@" $base) }}
+    {{- $base = first (splitList "@" $base) }}
+  {{- end }}
+  {{- /* $repoTag = a tag written in the repository: after a ":" in the last path part only, so a registry port (myreg:5000/app) isn't taken for a tag */}}
+  {{- $repoTag := "" }}
+  {{- $lastPart := last (splitList "/" $base) }}
+
+  {{- /* the last path part has a ":": split the tag off there */}}
+  {{- if contains ":" $lastPart }}
+    {{- $repoTag = last (splitList ":" $lastPart) }}
+    {{- $base = trimSuffix (printf ":%s" $repoTag) $base }}
+  {{- end }}
+  {{- /* $tag = the tag setting, which replaces a tag written in the repository; else the repository's own */}}
+  {{- $tag := $repoTag }}
+
+  {{- /* take the tag setting if it isn't empty; toString handles tags written as numbers, e.g. 1.27 */}}
+  {{- if $img.tag }}
+    {{- $tag = toString $img.tag }}
+  {{- end }}
+  {{- /* $digest = the digest setting, which replaces a digest written in the repository, the same way */}}
+  {{- $digest := $repoDigest }}
+
+  {{- /* take the digest setting if it isn't empty */}}
+  {{- if $img.digest }}
+    {{- $digest = toString $img.digest }}
+  {{- end }}
+  {{- /* rebuild the full image name: the name, then ":tag" and "@digest" if there are any */}}
+  {{- $imageRef := $base }}
+
+  {{- /* add the tag */}}
+  {{- if $tag }}
+    {{- $imageRef = printf "%s:%s" $imageRef $tag }}
+  {{- end }}
+
+  {{- /* add the digest */}}
+  {{- if $digest }}
+    {{- $imageRef = printf "%s@%s" $imageRef $digest }}
+  {{- end }}
+  {{- /* identity: who the pod runs as (the single source of truth, carried in $sshd). runAsUser is
+         required and everything derives from it: a non-root pod gets runAsGroup and fsGroup equal to
+         its runAsUser -- fsGroup makes mounted volumes writable without root and lets a non-root sshd
+         read its host key -- while a root pod gets neither, since root ignores file permissions. */}}
+  {{- $podSec := dict "runAsUser" (int $sshd.runAsUser) }}
+  {{- if not $sshd.root }}
+    {{- $_ := set $podSec "runAsGroup" (int $sshd.gid) }}
+    {{- $_ := set $podSec "fsGroup" (int $sshd.gid) }}
+  {{- end }}
+  {{- /* $inits = one entry per mounted pvc that has an init.script or init.chown */}}
+  {{- $inits := list }}
+
+  {{- /* look at each mount of this deployment */}}
+  {{- range $m := $mounts }}
+    {{- /* the mounted pvc's settings; an unknown pvc gives an empty dict (the unknown-pvc check further down reports it) */}}
+    {{- $pc := get $pvcByName $m.name | default dict }}
+
+    {{- /* $pcInit = the pvc's init block (empty when it has none) */}}
+    {{- $pcInit := $pc.init | default dict }}
+
+    {{- /* $chown = the pvc's resolved init.chown target ("", or "UID:GID"); resolveChown also turns
+           init.chown: true into the home user's UID:GID, so the wait-gate hash below matches the Job's */}}
+    {{- $chown := include "workshops.resolveChown" (dict "name" $m.name "init" $pcInit "mounters" $mounters) }}
+
+    {{- /* only pvcs with an init.script or init.chown need a wait-gate init container */}}
+    {{- if or $pcInit.script $chown }}
+      {{- /* remember what the wait-gate needs: the pvc name (container and volume name) and the init
+             hash the PVC's init Job records when it finishes -- the gate blocks until the marker holds
+             this hash. The hash is of the RESOLVED script + chown, so it matches init-job.yaml. */}}
+      {{- $inits = append $inits (dict "name" $m.name "hash" (include "workshops.createPVCInitHash" (dict "script" ($pcInit.script | default "") "chown" $chown))) }}
+    {{- end }}
+  {{- end }}
+  {{- /* $fileVols = every configMap and secret this deployment mounts, as one list (built below) */}}
+  {{- $fileVols := list }}
+  {{- /* volume names used so far, to catch the same configMap or secret listed twice */}}
+  {{- $fileVolNames := list }}
+  {{- /* PVC volume names (each PVC volume below is named by the PVC name); a configMap/secret volume
+         is named cm-<name>/secret-<name>, so a PVC named e.g. cm-foo would collide with configMap
+         foo's volume. Collect them so that collision fails with a clear error below. */}}
+  {{- $pvcVolNames := list }}
+  {{- range $m := $mounts }}
+    {{- $pvcVolNames = append $pvcVolNames $m.name }}
+  {{- end }}
+
+  {{- /* do configMaps, then secrets; $kind is "configMap" or "secret" */}}
+  {{- range $kind := list "configMap" "secret" }}
+    {{- /* the list's key in values: configMaps or secrets */}}
+    {{- $listKey := printf "%ss" $kind }}
+    {{- /* $refs = deploymentDefaults' list, unless the entry has its own key (so [] means none) */}}
+    {{- $refs := get $d $listKey | default list }}
+
+    {{- /* take the entry's own list if it sets the key */}}
+    {{- if hasKey $cfg $listKey }}
+      {{- $refs = get $cfg $listKey | default list }}
+    {{- end }}
+    {{- /* defaults for this kind: configMapDefaults or secretDefaults */}}
+    {{- $kindDefaults := get $.Values (printf "%sDefaults" $kind) | default dict }}
+
+    {{- /* each reference: {name, mountPath} mounts all files in a folder, {name, items} mounts single files */}}
+    {{- range $ref := $refs }}
+      {{- /* the referenced configMap's or secret's name */}}
+      {{- $refName := include "workshops.entryName" $ref }}
+
+      {{- /* a plain name doesn't say where to mount, so a map is needed */}}
+      {{- if not (kindIs "map" $ref) }}
+        {{- fail (printf "deployment %q, %s %q: write it as a map with mountPath (a folder) or items (single files)" $name $kind $refName) }}
+      {{- end }}
+      {{- /* existing: true = a configMap/secret made outside this chart (e.g. with kubectl); it's used by its exact name, and the chart can't see its files */}}
+      {{- $existing := $ref.existing | default false }}
+      {{- /* $obj = the configMap/secret this chart creates for it (stays empty for an existing one) */}}
+      {{- $obj := dict }}
+
+      {{- /* made by this chart: look it up */}}
+      {{- if not $existing }}
+        {{- $obj = get (get $files $kind) $refName }}
+
+        {{- /* stop with an error if it isn't in the configMaps/secrets list */}}
+        {{- if not $obj }}
+          {{- fail (printf "deployment %q references %s %q which is not in .Values.%s (for one made outside this chart, add existing: true)" $name $kind $refName $listKey) }}
+        {{- end }}
+      {{- end }}
+
+      {{- /* exactly one of mountPath or items: true when both are missing or both are set */}}
+      {{- if eq (not $ref.mountPath) (not $ref.items) }}
+        {{- fail (printf "deployment %q, %s %q: set either mountPath (all files in a folder) or items (single files), not both or neither" $name $kind $refName) }}
+      {{- end }}
+      {{- /* volume name: cm-<name> or secret-<name> */}}
+      {{- $volName := include "workshops.boundedName" (dict "name" (printf "%s-%s" (ternary "cm" "secret" (eq $kind "configMap")) $refName) "max" 63 "what" "volume") }}
+
+      {{- /* a mounted PVC of the same volume name (e.g. a PVC named cm-foo vs configMap foo) would make
+             two volumes share one name, which the API server rejects; fail clearly instead */}}
+      {{- if has $volName $pvcVolNames }}
+        {{- fail (printf "deployment %q: %s %q needs volume %q, but a mounted PVC already uses that volume name; rename the PVC or the %s" $name $kind $refName $volName $kind) }}
+      {{- end }}
+
+      {{- /* the same configMap or secret twice would give two volumes with one name */}}
+      {{- if has $volName $fileVolNames }}
+        {{- fail (printf "deployment %q lists %s %q twice; put all its items in one entry" $name $kind $refName) }}
+      {{- end }}
+      {{- $fileVolNames = append $fileVolNames $volName }}
+
+      {{- /* check each single file: its key must exist, and it needs a mountPath */}}
+      {{- range $it := ($ref.items | default list) }}
+
+        {{- /* the key must be one of the configMap's/secret's file names (only checkable for ones this chart makes) */}}
+        {{- if not $existing }}
+
+          {{- /* stop with an error, listing the files it does have */}}
+          {{- if not (has $it.key $obj.keys) }}
+            {{- fail (printf "deployment %q, %s %q: no file %q in it (it has: %s)" $name $kind $refName (toString $it.key) (join ", " ($obj.keys | sortAlpha))) }}
+          {{- end }}
+        {{- end }}
+
+        {{- /* each single file needs to know where to go */}}
+        {{- if not $it.mountPath }}
+          {{- fail (printf "deployment %q, %s %q: item %q needs a mountPath" $name $kind $refName (toString $it.key)) }}
+        {{- end }}
+        {{- /* mode 0 is mode 0000 (file unreadable), never a real intent; reject an explicit 0 the same way defaultMode does */}}
+        {{- if and (hasKey $it "mode") (eq (int $it.mode) 0) }}
+          {{- fail (printf "deployment %q, %s %q: item %q mode 0 is mode 0000 (file unreadable); use e.g. 0400 or 0644" $name $kind $refName (toString $it.key)) }}
+        {{- end }}
+      {{- end }}
+      {{- /* $objName = its real name: exactly as written for an existing one, else <release>-<name> */}}
+      {{- $objName := $refName }}
+
+      {{- /* made by this chart: add the release prefix, the same way configmap.yaml / secret.yaml name it */}}
+      {{- if not $existing }}
+        {{- $objName = include "workshops.resourceName" (dict "root" $ "name" $refName) }}
+      {{- end }}
+      {{- /* defaultMode 0 is mode 0000 (files unreadable), never a real intent, so reject an explicit 0 rather than silently falling back to the kind default */}}
+      {{- if and (hasKey $ref "defaultMode") (eq (int $ref.defaultMode) 0) }}
+        {{- fail (printf "%s %q: defaultMode 0 is mode 0000 (files unreadable); use e.g. 0400 or 0644" $kind $refName) }}
+      {{- end }}
+      {{- /* the mode the volume will use: the reference's own, else the kind default. With neither set
+             (or a kind default of 0) it would render as defaultMode: 0 (mode 0000, files unreadable),
+             so fail clearly instead of mounting unreadable files */}}
+      {{- $resolvedMode := $ref.defaultMode | default $kindDefaults.defaultMode }}
+      {{- if eq (int $resolvedMode) 0 }}
+        {{- fail (printf "deployment %q, %s %q: no usable defaultMode (the reference sets none and %sDefaults.defaultMode is unset or 0); set one, e.g. 0644, otherwise the files mount mode 0000 (unreadable)" $name $kind $refName $kind) }}
+      {{- end }}
+      {{- /* remember everything the volume and mounts need */}}
+      {{- $fileVols = append $fileVols (dict "kind" $kind "volName" $volName "objName" $objName "mountPath" ($ref.mountPath | default "") "items" ($ref.items | default list) "defaultMode" $resolvedMode "content" $obj.content) }}
+    {{- end }}
+  {{- end }}
+
+  {{- /* sshd on: mount its generated files and host key, skipping any path the deployment already mounts something at (its own wins) */}}
+  {{- if $sshd.enabled }}
+    {{- /* $usedPaths = every path the deployment already mounts something at */}}
+    {{- $usedPaths := list }}
+
+    {{- /* PVC mounts */}}
+    {{- range $m := $mounts }}
+      {{- $usedPaths = append $usedPaths $m.mountPath }}
+    {{- end }}
+
+    {{- /* configMap/secret mounts: folders and single files */}}
+    {{- range $fv := $fileVols }}
+      {{- $usedPaths = append $usedPaths $fv.mountPath }}
+
+      {{- /* each single file */}}
+      {{- range $it := $fv.items }}
+        {{- $usedPaths = append $usedPaths $it.mountPath }}
+      {{- end }}
+    {{- end }}
+    {{- /* $rootLogin = root may log in: root mode, with at least one key for root */}}
+    {{- $rootLogin := and $sshd.root (gt (len ($sshd.rootAuthorizedKeys | default list)) 0) }}
+    {{- /* $wanted = the generated files and where they go; mode 420 = 0644, 384 = 0600 */}}
+    {{- $wanted := list (dict "key" "passwd" "mountPath" "/etc/passwd" "mode" 420) (dict "key" "group" "mountPath" "/etc/group" "mode" 420) (dict "key" "00-k8s.conf" "mountPath" "/etc/ssh/sshd_config.d/00-k8s.conf" "mode" 420) }}
+
+    {{- /* each login user's keys, at /etc/ssh/authorized_keys/<name> */}}
+    {{- range $u := $sshd.users }}
+      {{- $wanted = append $wanted (dict "key" (printf "keys-%s" $u.name) "mountPath" (printf "/etc/ssh/authorized_keys/%s" $u.name) "mode" 420) }}
+    {{- end }}
+
+    {{- /* root mode: also the shadow file (accounts not locked) */}}
+    {{- if $sshd.root }}
+      {{- $wanted = append $wanted (dict "key" "shadow" "mountPath" "/etc/shadow" "mode" 384) }}
+    {{- end }}
+
+    {{- /* root may log in: also root's keys */}}
+    {{- if $rootLogin }}
+      {{- $wanted = append $wanted (dict "key" "root-keys" "mountPath" "/etc/ssh/authorized_keys/root" "mode" 420) }}
+    {{- end }}
+    {{- /* $items = the wanted files whose path isn't taken */}}
+    {{- $items := list }}
+
+    {{- /* keep each file unless the deployment mounts something at its path */}}
+    {{- range $w := $wanted }}
+
+      {{- /* path free: mount the generated file */}}
+      {{- if not (has $w.mountPath $usedPaths) }}
+        {{- $items = append $items $w }}
+      {{- end }}
+    {{- end }}
+
+    {{- /* the generated files, if any are left; their contents go into the restart fingerprint */}}
+    {{- if $items }}
+      {{- $fileVols = append $fileVols (dict "kind" "configMap" "volName" "sshd-files" "objName" $sshd.cmName "mountPath" "" "items" $items "defaultMode" 420 "content" (include "workshops.sshdFiles" $sshd | fromYaml)) }}
+    {{- end }}
+    {{- /* the host key: 0640 for a non-root sshd (readable through fsGroup), 0600 for a root sshd (which refuses a group-readable key it owns) */}}
+    {{- $hostKeyPath := "/etc/ssh/host_keys/ssh_host_ed25519_key" }}
+
+    {{- /* path free: mount the host key from its Secret */}}
+    {{- if not (has $hostKeyPath $usedPaths) }}
+      {{- $fileVols = append $fileVols (dict "kind" "secret" "volName" "sshd-host-key" "objName" $sshd.hostKeySecret "mountPath" "" "items" (list (dict "key" "ssh_host_ed25519_key" "mountPath" $hostKeyPath "mode" (ternary 384 416 $sshd.root))) "defaultMode" 420 "content" (dict "existingSecret" $sshd.hostKeySecret)) }}
+    {{- end }}
+  {{- end }}
+  {{- /* $filesChecksum = a fingerprint of all mounted configMap/secret contents; it changes when they do, which restarts the pods so they see the new files */}}
+  {{- $filesChecksum := "" }}
+
+  {{- /* only when something is mounted */}}
+  {{- if $fileVols }}
+    {{- /* collect the contents of everything mounted */}}
+    {{- $contents := list }}
+
+    {{- /* one item per mounted configMap/secret */}}
+    {{- range $fv := $fileVols }}
+      {{- $contents = append $contents $fv.content }}
+    {{- end }}
+    {{- /* fingerprint = sha256 of all the contents as JSON */}}
+    {{- $filesChecksum = $contents | toJson | sha256sum }}
+  {{- end }}
+  {{- /* $restricted = whether this deployment must meet the Kubernetes "restricted" Pod Security level:
+         deploymentDefaults.restricted (which ships true), overridden only by an EXPLICIT entry
+         value. An entry's restricted: null means "inherit the default", not false -- read from $cfg (not
+         $merged), because betterMerge2 deletes a null key, so $merged.restricted would be absent and
+         | default false would fail OPEN against the true default. README "Pod Security and the
+         restricted switch". */}}
+  {{- $restricted := $d.restricted | default false }}
+  {{- if and (hasKey $cfg "restricted") (not (kindIs "invalid" $cfg.restricted)) }}
+    {{- $restricted = $cfg.restricted }}
+  {{- end }}
+  {{- if not (kindIs "bool" $restricted) }}
+    {{- fail (printf "deployment %q: restricted must be true or false, not %v" $name $restricted) }}
+  {{- end }}
+  {{- /* $ctrSec = security settings for every container in the pod, main and init; stays empty unless restricted */}}
+  {{- $ctrSec := dict }}
+
+  {{- /* restricted: refuse what could never pass, then add the settings the level requires */}}
+  {{- if $restricted }}
+
+    {{- /* restricted forbids root in every container; the pod's root-ness comes from runAsUser (0). An
+           init.chown PVC (a root init Job) that a restricted deployment mounts is caught in
+           init-job.yaml: init.chown PVCs must be mounted only by root pods. */}}
+    {{- if $sshd.root }}
+      {{- fail (printf "deployment %q: restricted forbids root (runAsUser: 0); use a normal user such as 1000, or set restricted: false for a pod that needs root" $name) }}
+    {{- end }}
+
+    {{- /* pod level: Kubernetes refuses to start any container as root, and every container gets the runtime's standard syscall filter */}}
+    {{- $_ := set $podSec "runAsNonRoot" true }}
+    {{- $_ := set $podSec "seccompProfile" (dict "type" "RuntimeDefault") }}
+    {{- /* every container: can't gain privileges (setuid programs like sudo stop working), and has no special kernel capabilities */}}
+    {{- $ctrSec = dict "allowPrivilegeEscalation" false "capabilities" (dict "drop" (list "ALL")) }}
+  {{- end }}
+  {{- /* $command / $args: the merged values. Lists, so an entry's command: [] or args: [] replaces a
+         non-empty default (clears it); if neither sets either, they're worked out below. */}}
+  {{- $command := $merged.command }}
+  {{- $args := $merged.args }}
+  {{- /* $sshdScript = sshd's generated start script (with its start-up check), when sshd is on and nothing else sets the command */}}
+  {{- $sshdScript := "" }}
+
+  {{- /* nothing set anywhere: start sshd, or, with sshd off, a command that just keeps the container running */}}
+  {{- if and (not $command) (not $args) }}
+
+    {{- /* sshd: the generated start script (root mode: creates /run/sshd; both modes: checks sshd's real settings, then starts sshd) */}}
+    {{- if $sshd.enabled }}
+      {{- $command = list "sh" "-c" }}
+      {{- $sshdScript = include "workshops.sshdStart" $sshd }}
+
+    {{- /* no sshd: wait forever, and exit cleanly (with a timestamp) when Kubernetes stops the pod */}}
+    {{- else }}
+      {{- $command = list "bash" }}
+      {{- $args = list "-c" "trap 'date; echo SIGTERM_received; exit 0' SIGTERM SIGINT; sleep infinity & wait" }}
+    {{- end }}
+  {{- end }}
+  {{- /* $services = the deployment's Services, sshd's included (worked out in _helpers.tpl, as in service.yaml) */}}
+  {{- $services := (include "workshops.services" (dict "root" $ "cfg" $cfg "name" $name "sshd" $sshd) | fromJson).list }}
+  {{- /* $ctrPorts = the container's ports: one per port name across all its Services; $byName = the ones seen so far */}}
+  {{- $ctrPorts := list }}
+  {{- $byName := dict }}
+
+  {{- /* each Service */}}
+  {{- range $svc := $services }}
+
+    {{- /* each of its ports */}}
+    {{- range $p := $svc.ports }}
+
+      {{- /* name already declared by another Service: fine if it means the same container port, else stop */}}
+      {{- if hasKey $byName $p.name }}
+        {{- $prev := get $byName $p.name }}
+
+        {{- /* same name, different container port or protocol: the container can't declare both */}}
+        {{- if or (ne (int $prev.containerPort) (int $p.containerPort)) (ne $prev.protocol $p.protocol) }}
+          {{- fail (printf "deployment %q: port name %q is used for container port %v/%s and %v/%s; give them different names" $name $p.name $prev.containerPort $prev.protocol $p.containerPort $p.protocol) }}
+        {{- end }}
+
+      {{- /* new name: declare it on the container */}}
+      {{- else }}
+        {{- $_ := set $byName $p.name $p }}
+        {{- $ctrPorts = append $ctrPorts $p }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- /* $ctx = the dict passed to the helper snippets: root context plus this item's name */}}
+  {{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  {{- /* <release>-<name>, e.g. myrel-api */}}
+  name: {{ include "workshops.resourceName" $ctx }}
+  labels:
+  {{- /* insert the full label set on new lines, indented 4 spaces */}}
+  {{- include "workshops.labels" $ctx | nindent 4 }}
+spec:
+  {{- /* replica count worked out above */}}
+  replicas: {{ $replicas }}
+  selector:
+    matchLabels:
+  {{- /* which pods this Deployment owns: those carrying these labels (indented 6) */}}
+  {{- include "workshops.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+  {{- /* put the same labels on each pod so the selector (and the Service) can find it */}}
+  {{- include "workshops.selectorLabels" $ctx | nindent 8 }}
+  {{- /* only if configMaps/secrets are mounted: their fingerprint, so a content change restarts the pods */}}
+  {{- with $filesChecksum }}
+      annotations:
+        checksum/files: {{ . }}
+  {{- end }}
+    spec:
+  {{- /* don't mount the default ServiceAccount token unless asked (see automountServiceAccountToken
+         above): the workspace containers don't talk to the Kubernetes API. */}}
+      automountServiceAccountToken: {{ $automountSA }}
+  {{- /* hostname: show the release-prefixed name (<release>-<deployment>) in the shell prompt
+         (user@<release>-<deployment>) instead of the generated pod name, so you can tell which
+         release/workshop you're on. Single-replica only: with replicas > 1 the shared pod template
+         would give every pod the same hostname, so leave it unset and let Kubernetes use the
+         per-pod name. resourceName (the same name as the Deployment object) bounds it to a valid
+         <= 63-char DNS label; quote it so an all-digit name isn't read as a number. */}}
+  {{- if le (int $replicas) 1 }}
+      hostname: {{ include "workshops.resourceName" $ctx | quote }}
+  {{- end }}
+  {{- /* only if anything was collected above (user/group settings, plus runAsNonRoot and seccompProfile with restricted): write it as the pod securityContext */}}
+  {{- with $podSec }}
+      securityContext:
+    {{- /* inside "with", the dot is $podSec; toYaml turns it into YAML, nindent 8 places it under securityContext */}}
+    {{- toYaml . | nindent 8 }}
+  {{- end }}
+
+  {{- /* nodeSelector: schedule the pod only on nodes carrying these labels; empty = any node. Pins pods together so they can share a ReadWriteOnce PVC (README "Access modes"). */}}
+  {{- with $nodeSelector }}
+      nodeSelector:
+    {{- toYaml . | nindent 8 }}
+  {{- end }}
+
+  {{- /* only if a mounted pvc has an init.script or init.chown: each such pvc gets a small
+         wait-gate init container that blocks until that pvc's init Job has finished (recorded
+         the current init hash in the marker), so the app never starts on an un-initialized or
+         half-initialized volume. Init containers run to completion, in order, before the main
+         container. The init work itself runs once in the per-PVC Job (templates/init-job.yaml),
+         not here -- these containers only wait. */}}
+  {{- if $inits }}
+      initContainers:
+
+    {{- /* one wait-gate per mounted pvc with init settings; $i is the entry built above */}}
+    {{- range $i := $inits }}
+        {{- /* wait-init-<pvc>, e.g. wait-init-home */}}
+        - name: wait-init-{{ $i.name }}
+          {{- /* a tiny image: the gate only reads a marker file, so it needs none of the app's
+                 tools (deploymentDefaults.initWaitImage, busybox by default). required, so an
+                 explicit initWaitImage: "" (or a nil override) fails the render with a clear
+                 message instead of rendering an empty image: and leaving every init-PVC pod
+                 unschedulable -- matching the init Job's own empty-image guard, and failing fast
+                 rather than handing an air-gapped cluster a busybox it can't pull. */}}
+          image: {{ required "deploymentDefaults.initWaitImage is empty: set it to a small image the wait-gate can pull (busybox by default), or to your registry mirror on an air-gapped cluster" $.Values.deploymentDefaults.initWaitImage | quote }}
+      {{- /* restricted: the same container security settings as the main container; otherwise
+             inherit the pod's. The gate only reads a file, so it never needs root. */}}
+      {{- with $ctrSec }}
+          securityContext:
+        {{- /* allowPrivilegeEscalation and capabilities, as YAML under securityContext */}}
+        {{- toYaml . | nindent 12 }}
+      {{- end }}
+          env:
+            {{- /* the init hash this PVC must be initialized for; the Job writes it into the
+                   marker when it finishes. This env is part of the pod template, so changing a
+                   pvc's init settings changes the hash and rolls the pods that mount it. */}}
+            - name: INIT_HASH
+              value: {{ $i.hash | quote }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              # wait until the pvc's init Job has recorded this exact hash, then start
+              until [ "$(cat /pvc/.pvc-init-done 2>/dev/null)" = "$INIT_HASH" ]; do
+                echo "{{ $i.name }}: waiting for the init Job to finish"
+                sleep 2
+              done
+          volumeMounts:
+            {{- /* mount the WHOLE pvc (no subPath), read-only: the init marker is at the pvc
+                   root, which is where the init Job writes it */}}
+            - name: {{ $i.name }}
+              mountPath: /pvc
+              readOnly: true
+    {{- end }}
+  {{- end }}
+      containers:
+        {{- /* container name = the plain entry name, e.g. api */}}
+        - name: {{ $name }}
+          {{- /* the image worked out above, wrapped in quotes */}}
+          image: {{ $imageRef | quote }}
+  {{- /* pull policy from the merged image map, if any; without one Kubernetes uses its own default */}}
+  {{- with $img.pullPolicy }}
+          imagePullPolicy: {{ . }}
+  {{- end }}
+  {{- /* restricted only: the container security settings worked out above */}}
+  {{- with $ctrSec }}
+          securityContext:
+    {{- /* allowPrivilegeEscalation and capabilities, as YAML under securityContext */}}
+    {{- toYaml . | nindent 12 }}
+  {{- end }}
+  {{- /* TZ from the timezone setting (README "Time zone"); skipped when empty */}}
+  {{- with $timezone }}
+          env:
+            - name: TZ
+              value: {{ . | quote }}
+  {{- end }}
+  {{- /* entry's workingDir when it sets the key ($merged folds the entry over the default, so an entry's workingDir: "" to clear still counts over a non-empty default), else the default; "with" skips the block when the result is empty */}}
+  {{- $workingDir := $merged.workingDir }}
+  {{- with $workingDir }}
+          {{- /* the dot is the chosen directory */}}
+          workingDir: {{ . | quote }}
+  {{- end }}
+  {{- /* the command worked out above (the deployment's own, the default's, sshd's or the keep-running one) */}}
+  {{- with $command }}
+          command:
+    {{- /* write the list as YAML, indented 12 under command */}}
+    {{- toYaml . | nindent 12 }}
+  {{- end }}
+  {{- /* the args worked out above; skipped when empty */}}
+  {{- with $args }}
+          args:
+    {{- /* write the list as YAML, indented 12 under args */}}
+    {{- toYaml . | nindent 12 }}
+  {{- end }}
+
+  {{- /* sshd's start script, as a readable block (its one argument to sh -c) */}}
+  {{- with $sshdScript }}
+          args:
+            - |
+    {{- /* the script, indented 14 */}}
+    {{- . | nindent 14 }}
+  {{- end }}
+  {{- /* the container's ports, from all its Services (sshd's included); none = no ports listed */}}
+  {{- with $ctrPorts }}
+          ports:
+
+    {{- /* one per port name */}}
+    {{- range $cp := . }}
+            - name: {{ $cp.name }}
+              containerPort: {{ $cp.containerPort }}
+              protocol: {{ $cp.protocol }}
+    {{- end }}
+  {{- end }}
+  {{- /* resources worked out above; skipped entirely when the map is empty */}}
+  {{- with $resources }}
+          resources:
+    {{- /* write the requests/limits map as YAML, indented 12 */}}
+    {{- toYaml . | nindent 12 }}
+  {{- end }}
+
+  {{- /* only add volumeMounts if this deployment mounts any pvcs, configMaps or secrets */}}
+  {{- if or $mounts $fileVols }}
+          volumeMounts:
+
+    {{- /* one mount per pvc entry; $m is the current mount, e.g. {name: data, mountPath: /data} */}}
+    {{- range $m := $mounts }}
+            {{- /* volume name, matched to the volumes list further down */}}
+            - name: {{ $m.name }}
+              {{- /* given mountPath, else <mountPathBase>/<pvc name> (filled in above) */}}
+              mountPath: {{ $m.mountPath }}
+      {{- /* subPath only if one was given */}}
+      {{- with $m.subPath }}
+              subPath: {{ . }}
+      {{- end }}
+
+      {{- /* readOnly only if set to true */}}
+      {{- if $m.readOnly }}
+              readOnly: true
+      {{- end }}
+    {{- end }}
+
+    {{- /* configMap and secret mounts; $fv is one reference worked out above */}}
+    {{- range $fv := $fileVols }}
+
+      {{- /* whole folder: every file of the configMap/secret appears in mountPath */}}
+      {{- if $fv.mountPath }}
+            - name: {{ $fv.volName }}
+              mountPath: {{ $fv.mountPath | quote }}
+              readOnly: true
+      {{- end }}
+
+      {{- /* single files: each one placed at its own path */}}
+      {{- range $it := $fv.items }}
+            - name: {{ $fv.volName }}
+              mountPath: {{ $it.mountPath | quote }}
+              {{- /* subPath = the file's name inside the volume (its key) */}}
+              subPath: {{ $it.key | quote }}
+              readOnly: true
+      {{- end }}
+    {{- end }}
+  {{- end }}
+
+  {{- /* same check again, this time for the pod-level volumes list */}}
+  {{- if or $mounts $fileVols }}
+      volumes:
+
+    {{- /* one volume per mount entry */}}
+    {{- range $m := $mounts }}
+
+      {{- /* the pvc name must appear in the top-level pvcs list ... */}}
+      {{- if not (has $m.name $allPvcs) }}
+        {{- /* ... otherwise stop with an error naming the deployment and the unknown pvc */}}
+        {{- fail (printf "deployment %q references pvc %q which is not in .Values.pvcs" $name $m.name) }}
+      {{- end }}
+        {{- /* volume name, matching the volumeMounts entry above */}}
+        - name: {{ $m.name }}
+          persistentVolumeClaim:
+            {{- /* the PVC's real name: <release>-<pvc>, built the same way pvc.yaml names it */}}
+            claimName: {{ include "workshops.resourceName" (dict "root" $ "name" $m.name) }}
+    {{- end }}
+
+    {{- /* one volume per configMap/secret reference */}}
+    {{- range $fv := $fileVols }}
+        - name: {{ $fv.volName }}
+
+      {{- /* a configMap volume ... */}}
+      {{- if eq $fv.kind "configMap" }}
+          configMap:
+            {{- /* its real name: <release>-<name> */}}
+            name: {{ $fv.objName }}
+
+      {{- /* ... or a secret volume */}}
+      {{- else }}
+          secret:
+            {{- /* its real name: <release>-<name> */}}
+            secretName: {{ $fv.objName }}
+      {{- end }}
+            {{- /* permissions for the files, e.g. 0644 (Kubernetes shows it as the decimal 420) */}}
+            defaultMode: {{ $fv.defaultMode | int }}
+
+      {{- /* single files: only these keys go in the volume, each with its own permissions if given */}}
+      {{- if $fv.items }}
+            items:
+
+        {{- /* one item per single file; $it is e.g. {key: shadow, mountPath: /etc/shadow, mode: 0600} */}}
+        {{- range $it := $fv.items }}
+              - key: {{ $it.key | quote }}
+                path: {{ $it.key | quote }}
+
+          {{- /* this file's own permissions, if given */}}
+          {{- if hasKey $it "mode" }}
+                mode: {{ $it.mode | int }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}

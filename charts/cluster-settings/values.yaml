@@ -1,0 +1,114 @@
+# cluster-settings: cluster-wide things for the workshops chart, installed once by
+# someone with cluster-admin rights. Setting names aren't checked: a misspelled
+# setting is ignored and its default used, so check the result with helm
+# template.
+# See README.md.
+
+# =============================================================================
+# keep
+# true = Helm never deletes anything this chart created: not on helm uninstall,
+# and not when you remove an entry from a list here. Uninstalling the chart then
+# leaves the protection, namespaces and StorageClasses in place. Remove things on purpose
+# with kubectl. README "Uninstalling".
+# =============================================================================
+keep: true
+
+# =============================================================================
+# deletionProtection
+# An admission policy that refuses deleting any object of the listed kinds that
+# carries the label <label>: "true", whoever deletes it and with whatever tool.
+# The workshops chart puts this label on its PVCs (pvcDefaults.protect); the namespaces below
+# get it too (namespaceDefaults.protect). Needs Kubernetes 1.30 or newer.
+# README "Deletion protection".
+# =============================================================================
+deletionProtection:
+  enabled: true                  # false = no policy (labels then do nothing)
+  name: workshops-deletion-protection   # name of the policy and its binding
+  label: workshops/protect          # must match the label the workshops chart puts on its PVCs
+  # The kinds the policy protects, as admission resourceRules -- one rule per API group, so you can
+  # protect kinds outside core/v1. The default is the core API group (namespaces, PVCs, PVs).
+  resourceRules:
+    - apiGroups: [""]            # "" = the core API group (Pods, Services, Namespaces, PVCs, PVs)
+      apiVersions: ["v1"]
+      resources:
+        - namespaces
+        - persistentvolumeclaims
+        - persistentvolumes
+    # add a rule for another group to protect more kinds, e.g.:
+    # - apiGroups: ["apps"]
+    #   apiVersions: ["v1"]
+    #   resources: [statefulsets]
+
+# =============================================================================
+# namespaces
+# One Namespace per entry, owned by this chart, with the protect label and
+# Pod Security labels. An entry is a plain name (all namespaceDefaults) or a map:
+#
+#   name:          required in the map form
+#   protect:       true = label it <deletionProtection.label>: "true", so it
+#                  can't be deleted                namespaceDefaults.protect
+#   podSecurity:   Pod Security levels per mode, e.g. {enforce: baseline,
+#                  warn: restricted}; each becomes a
+#                  pod-security.kubernetes.io/<mode> label
+#                                                  namespaceDefaults.podSecurity
+#   labels:        extra labels                    namespaceDefaults.labels
+#   annotations:   extra annotations               namespaceDefaults.annotations
+#
+# A namespace that already exists (e.g. the one workshops is installed in) must be
+# handed to this chart once before installing: README "Taking over an existing
+# namespace".
+# =============================================================================
+namespaces: []
+# namespaces:
+#   - name: new-yankee-workshop
+#     podSecurity:
+#       enforce: baseline        # refuse pods that break the baseline rules
+#       warn: restricted         # warn about pods that break the restricted rules
+
+# =============================================================================
+# storageClasses
+# One StorageClass is created for each entry, named exactly as written, and
+# shared by every workshops release: its PVCs use one with storageClassName.
+# Main use: a copy of an existing class (e.g. Piraeus) with reclaimPolicy:
+# Retain, so deleting a PVC keeps its data. README "StorageClasses".
+#
+#   name:                 required; must not exist yet in the cluster
+#   provisioner:          required; copy from your existing class
+#   parameters:           map; copy from your existing class
+#   reclaimPolicy:        Retain | Delete     storageClassDefaults.reclaimPolicy
+#   volumeBindingMode:    Immediate | WaitForFirstConsumer
+#                                             storageClassDefaults.volumeBindingMode
+#   allowVolumeExpansion: true | false        storageClassDefaults.allowVolumeExpansion
+#   mountOptions:         list
+#   annotations:          map
+# =============================================================================
+storageClasses: []
+# storageClasses:
+#   # Your Piraeus class, but keeping volumes when a PVC is deleted.
+#   # Copy provisioner and parameters from: kubectl get storageclass <class> -o yaml
+#   - name: piraeus-retain
+#     provisioner: linstor.csi.linbit.com
+#     parameters:
+#       linstor.csi.linbit.com/storagePool: pool1
+#       linstor.csi.linbit.com/placementCount: "2"
+#
+# Then, in the workshops chart's values, use it for all PVCs or just some:
+#   pvcDefaults:
+#     storageClassName: piraeus-retain
+
+# =============================================================================
+# Defaults
+# =============================================================================
+
+# Applied to every namespace unless the entry overrides it
+namespaceDefaults:
+  protect: true      # label namespaces so the policy refuses deleting them
+  podSecurity: {}    # {} = no Pod Security labels (the cluster's default level)
+  labels: {}
+  annotations: {}
+
+# Applied to every StorageClass in the storageClasses list
+storageClassDefaults:
+  reclaimPolicy: Retain                   # deleting a PVC keeps its volume and data
+  volumeBindingMode: WaitForFirstConsumer # create a volume once a pod needs it, on that pod's node
+  allowVolumeExpansion: true              # PVC sizes can be increased later

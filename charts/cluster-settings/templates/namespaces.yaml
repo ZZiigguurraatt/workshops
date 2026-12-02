@@ -1,0 +1,111 @@
+{{- /* namespaces.yaml: one Namespace per entry in .Values.namespaces, with the protect label and Pod Security labels. An existing namespace must be adopted once first (README "Taking over an existing namespace") */}}
+
+{{- /* names seen so far, to reject the same namespace listed twice */}}
+{{- $seenNs := list }}
+
+{{- /* loop over namespaces; $ns is the current entry (a plain name or a map) */}}
+{{- range $ns := .Values.namespaces }}
+  {{- /* $cfg = per-namespace settings; empty for plain-name entries */}}
+  {{- $cfg := dict }}
+
+  {{- /* a map entry: use it as $cfg */}}
+  {{- if kindIs "map" $ns }}
+    {{- $cfg = $ns }}
+
+  {{- /* anything other than text or a map, e.g. an unquoted on or yes */}}
+  {{- else if not (kindIs "string" $ns) }}
+    {{- fail (printf "a namespaces entry was read as %v, not as a name: put the name in quotes" $ns) }}
+  {{- end }}
+  {{- /* $name = the namespace's name, used exactly as written */}}
+  {{- $name := ternary $ns ($cfg.name | default "") (kindIs "string" $ns) }}
+
+  {{- /* a map name YAML read as a bool/number is not text (e.g. unquoted on/true/123): reject it like storageClasses does, before it renders an invalid name */}}
+  {{- if and (kindIs "map" $ns) (hasKey $cfg "name") (not (kindIs "string" $cfg.name)) }}
+    {{- fail (printf "a namespaces map entry name was read as %v, not as text: YAML reads unquoted on/off/yes/no/true/false (and numbers) as non-text, so put the name in quotes, e.g. name: \"on\"" $cfg.name) }}
+  {{- end }}
+
+  {{- /* a map entry needs a name */}}
+  {{- if not $name }}
+    {{- fail "each map entry in namespaces needs a name" }}
+  {{- end }}
+
+  {{- /* a namespace name is an RFC-1123 label: lowercase letters, digits and '-', starting and
+         ending with a letter or digit, 63 characters or fewer. The API server rejects anything
+         else; stop with a clear message naming the namespace instead of a server-side error. */}}
+  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $name) }}
+    {{- fail (printf "namespace %q must be lowercase letters, digits and '-', starting and ending with a letter or digit (an RFC-1123 label)" $name) }}
+  {{- end }}
+  {{- if gt (len $name) 63 }}
+    {{- fail (printf "namespace %q is %d characters; namespace names must be 63 or fewer" $name (len $name)) }}
+  {{- end }}
+
+  {{- /* each namespace name must be unique: two entries with the same name render two Namespace
+         objects with the same metadata.name, which the API server rejects */}}
+  {{- if has $name $seenNs }}
+    {{- fail (printf "namespace %q is listed more than once; each namespaces entry needs a unique name" $name) }}
+  {{- end }}
+  {{- $seenNs = append $seenNs $name }}
+  {{- /* $merged = the entry merged OVER namespaceDefaults (betterMerge2): ONE merge resolves protect,
+         podSecurity, labels and annotations, so the reads below are $merged.<key> instead of per-field
+         merges and a hasKey ladder -- the same pattern the workshops chart (and storageclass.yaml here)
+         use. An entry's protect: false, a partial podSecurity/labels override, or a null that clears a
+         default all count, since betterMerge2 lets an override win over a non-empty default. */}}
+  {{- $merged := (include "cluster-settings.betterMerge2" (list $.Values.namespaceDefaults $cfg)) | fromYaml }}
+  {{- /* $protect = the merged value (the entry's, else namespaceDefaults.protect, which ships true) */}}
+  {{- $protect := $merged.protect | default false }}
+  {{- /* $podSecurity = the merged Pod Security levels, e.g. {enforce: baseline, warn: restricted} */}}
+  {{- $podSecurity := $merged.podSecurity | default dict }}
+  {{- /* each Pod Security entry must be a known mode (enforce, warn, audit) mapped to a known level
+         (privileged, baseline, restricted): a typo like enfoce or restrictd renders a label the API
+         server silently ignores, so the namespace quietly loses the protection you asked for. Fail
+         clearly naming the bad key or value instead. */}}
+  {{- range $mode, $level := $podSecurity }}
+    {{- if not (has $mode (list "enforce" "warn" "audit")) }}
+      {{- fail (printf "namespace %q: podSecurity mode %q is not one of enforce, warn, audit" $name $mode) }}
+    {{- end }}
+    {{- if not (has (toString $level) (list "privileged" "baseline" "restricted")) }}
+      {{- fail (printf "namespace %q: podSecurity.%s level %q is not one of privileged, baseline, restricted" $name $mode (toString $level)) }}
+    {{- end }}
+  {{- end }}
+  {{- /* $labels = the merged extra labels (namespaceDefaults.labels, the entry's on top) */}}
+  {{- $labels := $merged.labels | default dict }}
+  {{- /* $annotations = the merged extra annotations, the same way */}}
+  {{- $annotations := $merged.annotations | default dict }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $name }}
+  labels:
+  {{- /* full label set, indented 4 */}}
+  {{- include "cluster-settings.labels" $ | nindent 4 }}
+
+  {{- /* protect: the label the deletion-protection policy looks for */}}
+  {{- if $protect }}
+    {{ $.Values.deletionProtection.label }}: "true"
+  {{- end }}
+
+  {{- /* one Pod Security label per mode set: enforce, warn, audit */}}
+  {{- range $mode, $level := $podSecurity }}
+    pod-security.kubernetes.io/{{ $mode }}: {{ $level | quote }}
+  {{- end }}
+
+  {{- /* any extra labels */}}
+  {{- with $labels }}
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+
+  {{- /* keep (helm uninstall leaves the namespace and everything in it) and any extra annotations */}}
+  {{- if or $.Values.keep $annotations }}
+  annotations:
+    {{- /* the helm.sh/resource-policy: keep annotation, when keep is on */}}
+    {{- with (include "cluster-settings.keepAnnotation" $) }}
+      {{- . | nindent 4 }}
+    {{- end }}
+
+    {{- /* any extra annotations */}}
+    {{- with $annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}

@@ -1,0 +1,40 @@
+{{- /* sshd.yaml: for each deployment with sshd enabled, a ConfigMap holding its generated sshd files: passwd, group, shadow (root mode), the sshd config and the authorized keys (README "sshd") */}}
+
+{{- /* loop over deployments; $dep is the current entry */}}
+{{- range $dep := .Values.deployments }}
+  {{- /* $name = the entry's name */}}
+  {{- $name := include "workshops.entryName" $dep }}
+  {{- /* $cfg = per-deployment settings; empty for plain-name entries */}}
+  {{- $cfg := dict }}
+
+  {{- /* a map entry: use it as $cfg */}}
+  {{- if kindIs "map" $dep }}
+    {{- $cfg = $dep }}
+  {{- end }}
+  {{- /* $sshd = this deployment's sshd settings, worked out the same way deployment.yaml does */}}
+  {{- $sshd := include "workshops.sshd" (dict "root" $ "cfg" $cfg "name" $name) | fromJson }}
+
+  {{- /* only for deployments with sshd enabled */}}
+  {{- if $sshd.enabled }}
+  {{- /* the generated sshd ConfigMap is named <release>-<deployment>-sshd. A user configMap named
+         "<deployment>-sshd" resolves to the same object name (configmap.yaml uses <release>-<name>),
+         so the two ConfigMaps would collide at apply. Catch it here with a clear message. */}}
+  {{- range $cm := $.Values.configMaps }}
+    {{- if eq (include "workshops.resourceName" (dict "root" $ "name" (include "workshops.entryName" $cm))) $sshd.cmName }}
+      {{- fail (printf "configMap %q collides with the sshd ConfigMap generated for deployment %q (both are named %q); rename the configMap or disable sshd for that deployment" (include "workshops.entryName" $cm) $name $sshd.cmName) }}
+    {{- end }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  {{- /* <release>-<deployment>-sshd; deployment.yaml mounts it by the same name */}}
+  name: {{ $sshd.cmName }}
+  labels:
+    {{- /* full label set, indented 4 */}}
+    {{- include "workshops.labels" (dict "root" $ "name" $name) | nindent 4 }}
+data:
+    {{- /* the generated files, indented 2 */}}
+    {{- include "workshops.sshdFiles" $sshd | nindent 2 }}
+  {{- end }}
+{{- end }}

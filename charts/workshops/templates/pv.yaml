@@ -1,0 +1,116 @@
+{{- /* A PersistentVolume is created only for pvc entries that set localPath */}}
+
+{{- /* loop over pvcs; $pvc is the current entry */}}
+{{- range $pvc := .Values.pvcs }}
+
+  {{- /* plain-string entries can't have localPath, so only look at maps */}}
+  {{- if kindIs "map" $pvc }}
+
+    {{- /* skip entries without localPath; they're normal PVCs and need no PV */}}
+    {{- if $pvc.localPath }}
+      {{- /* $name = the entry's name */}}
+      {{- $name := include "workshops.entryName" $pvc }}
+      {{- /* $p = entry merged over pvcDefaults with betterMerge2 (size, accessModes, storageClassName); an entry's explicit storageClassName: "" wins over a non-empty default, exactly as in pvc.yaml, so the PV's class stays equal to its PVC's -- a mismatch would stop binding */}}
+      {{- $p := (include "workshops.betterMerge2" (list $.Values.pvcDefaults $pvc)) | fromYaml }}
+      {{- /* $lp = the entry's localPath merged over localPathDefaults with betterMerge2 (type, hostPathType, reclaimPolicy), so an entry's explicit hostPathType: "" (Kubernetes's "no checks" mode) wins over the DirectoryOrCreate default -- plain merge would drop it */}}
+      {{- $lp := (include "workshops.betterMerge2" (list $.Values.localPathDefaults $pvc.localPath)) | fromYaml }}
+      {{- /* $ctx = dict for the helper snippets */}}
+      {{- $ctx := dict "root" $ "name" $name }}
+      {{- /* site-wide PVC defaults (empty dict if the whole block is absent) */}}
+      {{- $pvcDefaults := $.Values.pvcDefaults | default dict }}
+      {{- /* $keep = the same keep setting as the PVC: a kept PVC needs its PV kept too, or the PVC is left pointing at nothing. Resolution matches pvc.yaml: entry, else pvcDefaults, else true, via hasKey so an explicit false is honored. */}}
+      {{- $keep := true }}
+      {{- if hasKey $pvcDefaults "keep" }}
+        {{- $keep = $pvcDefaults.keep }}
+      {{- end }}
+      {{- if hasKey $pvc "keep" }}
+        {{- $keep = $pvc.keep }}
+      {{- end }}
+      {{- /* $protect = the same protect setting as the PVC: a protected PVC's PV is protected too. Resolution matches pvc.yaml: entry, else pvcDefaults, else true. Like the PVC, a keep: false PV must resolve to protect: false (pvc.yaml fails the install otherwise). */}}
+      {{- $protect := true }}
+      {{- if hasKey $pvcDefaults "protect" }}
+        {{- $protect = $pvcDefaults.protect }}
+      {{- end }}
+      {{- if hasKey $pvc "protect" }}
+        {{- $protect = $pvc.protect }}
+      {{- end }}
+
+      {{- /* not kept: not protected. pvc.yaml fails the install when a keep: false PVC resolves to protect: true, so by the time this renders protect is already false; set it defensively anyway */}}
+      {{- if not $keep }}
+        {{- $protect = false }}
+      {{- end }}
+
+      {{- /* stop with an error if no path was given */}}
+      {{- if not $lp.path }}
+        {{- fail (printf "pvc %q: localPath.path is required" $name) }}
+      {{- end }}
+
+      {{- /* stop with an error if no node was given: Kubernetes requires it for local, and for hostPath it pins the volume to the node holding the data (without it, a pod restarted elsewhere would get an empty folder) */}}
+      {{- if not $lp.node }}
+        {{- fail (printf "pvc %q: localPath.node is required: the name of the node whose disk holds the data (kubectl get nodes); without it, a pod restarted on another node would find an empty folder" $name) }}
+      {{- end }}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  {{- /* <namespace>-<release>-<pvc>; pvc.yaml uses the same name as volumeName */}}
+  name: {{ include "workshops.pvName" $ctx }}
+  labels:
+      {{- /* full label set, indented 4 */}}
+      {{- include "workshops.labels" $ctx | nindent 4 }}
+
+      {{- /* protect: the workshops/protect label the deletion-blocking policy looks for (deletionProtection.label;
+             must match cluster-settings' deletionProtection.label) */}}
+      {{- if $protect }}
+    {{ ($.Values.deletionProtection | default dict).label | default "workshops/protect" }}: "true"
+      {{- end }}
+
+      {{- /* keep: the helm.sh/resource-policy: keep annotation, so Helm leaves this PV in place, like its PVC */}}
+      {{- if $keep }}
+  annotations:
+    helm.sh/resource-policy: keep
+      {{- end }}
+spec:
+  capacity:
+    {{- /* PV size = the PVC's requested size */}}
+    storage: {{ $p.size }}
+  accessModes:
+      {{- /* same access modes as the PVC, so they can bind */}}
+      {{- toYaml $p.accessModes | nindent 4 }}
+  {{- /* Retain keeps the data when the PVC is deleted; Delete removes the PV */}}
+  persistentVolumeReclaimPolicy: {{ $lp.reclaimPolicy }}
+  {{- /* same class as the PVC (quoted so "" is written); a mismatch would stop binding */}}
+  storageClassName: {{ $p.storageClassName | quote }}
+  volumeMode: Filesystem
+
+      {{- /* type local: an existing directory or disk on the node */}}
+      {{- if eq $lp.type "local" }}
+  local:
+    {{- /* directory on the node */}}
+    path: {{ $lp.path }}
+      {{- /* type hostPath: a directory on the node, optionally created for you */}}
+      {{- else if eq $lp.type "hostPath" }}
+  hostPath:
+    {{- /* directory on the node */}}
+    path: {{ $lp.path }}
+    {{- /* e.g. DirectoryOrCreate: create the directory if it's missing */}}
+    type: {{ $lp.hostPathType }}
+      {{- /* anything else is a typo: stop with an error */}}
+      {{- else }}
+        {{- fail (printf "pvc %q: localPath.type must be local or hostPath" $name) }}
+      {{- end }}
+      {{- /* pin the PV to its node; the scheduler then puts pods using it on that node */}}
+      {{- with $lp.node }}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                {{- /* the dot is the node name */}}
+                - {{ . }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}

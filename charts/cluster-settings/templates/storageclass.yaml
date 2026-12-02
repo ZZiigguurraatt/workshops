@@ -1,0 +1,101 @@
+{{- /* storageclass.yaml: one StorageClass per entry in .Values.storageClasses. StorageClasses are cluster-wide, so each is named exactly as written, without the release prefix */}}
+
+{{- /* names seen so far, to reject the same StorageClass listed twice */}}
+{{- $seenSc := list }}
+
+{{- /* loop over storageClasses; $sc is the current entry */}}
+{{- range $sc := .Values.storageClasses }}
+
+  {{- /* a StorageClass needs at least a provisioner, so a plain name isn't enough */}}
+  {{- if not (kindIs "map" $sc) }}
+    {{- fail (printf "storageClass %v needs settings: write it as a map {name, provisioner, parameters} (and quote names YAML would read as true/false)" $sc) }}
+  {{- end }}
+  {{- /* $name = the entry's name, used as-is; it must be there and be text */}}
+  {{- $name := $sc.name }}
+
+  {{- /* stop if the name is missing or YAML didn't read it as text (e.g. an unquoted on) */}}
+  {{- if not (kindIs "string" $name) }}
+    {{- fail (printf "each storageClasses entry needs a name that is text, got %v: put the name in quotes" $name) }}
+  {{- end }}
+
+  {{- /* a StorageClass name is an RFC-1123 subdomain: lowercase letters, digits, '-' and '.', each
+         dot-separated part starting and ending with a letter or digit, 253 characters or fewer (so
+         dots are allowed here, unlike a namespace label). The API server rejects anything else. */}}
+  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $name) }}
+    {{- fail (printf "storageClass %q must be lowercase letters, digits, '-' and '.', each dot-separated part starting and ending with a letter or digit (an RFC-1123 subdomain)" $name) }}
+  {{- end }}
+  {{- if gt (len $name) 253 }}
+    {{- fail (printf "storageClass %q is %d characters; names must be 253 or fewer" $name (len $name)) }}
+  {{- end }}
+
+  {{- /* each StorageClass name must be unique: two entries with the same name render two objects
+         with the same metadata.name, which the API server rejects */}}
+  {{- if has $name $seenSc }}
+    {{- fail (printf "storageClass %q is listed more than once; each storageClasses entry needs a unique name" $name) }}
+  {{- end }}
+  {{- $seenSc = append $seenSc $name }}
+  {{- /* $c = the entry merged over storageClassDefaults (reclaimPolicy, volumeBindingMode, allowVolumeExpansion, mountOptions) with betterMerge2, so an entry's explicit falsy field (e.g. mountOptions: [] to clear a default list) wins -- plain merge would drop it; betterMerge2 copies the defaults internally */}}
+  {{- $c := (include "cluster-settings.betterMerge2" (list ($.Values.storageClassDefaults | default dict) $sc)) | fromYaml }}
+
+  {{- /* the provisioner is what creates the volumes, e.g. linstor.csi.linbit.com for Piraeus */}}
+  {{- if not $c.provisioner }}
+    {{- fail (printf "storageClass %q needs a provisioner: copy it from your existing StorageClass (README \"StorageClasses\")" $name) }}
+  {{- end }}
+  {{- /* $params = the parameters as text: Kubernetes only accepts text values, and YAML reads 2 or true as a number or true/false */}}
+  {{- $params := dict }}
+
+  {{- /* copy each parameter, turned into text */}}
+  {{- range $k, $v := ($c.parameters | default dict) }}
+    {{- $_ := set $params $k (toString $v) }}
+  {{- end }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  {{- /* the exact name; PVCs refer to it with storageClassName */}}
+  name: {{ $name }}
+  labels:
+  {{- /* full label set, indented 4 */}}
+  {{- include "cluster-settings.labels" $ | nindent 4 }}
+
+  {{- /* keep (helm uninstall leaves the class in place) and any extra annotations */}}
+  {{- if or $.Values.keep $c.annotations }}
+  annotations:
+    {{- /* the helm.sh/resource-policy: keep annotation, when keep is on */}}
+    {{- with (include "cluster-settings.keepAnnotation" $) }}
+      {{- . | nindent 4 }}
+    {{- end }}
+
+    {{- /* any extra annotations */}}
+    {{- with $c.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- /* the driver that creates the volumes */}}
+provisioner: {{ $c.provisioner }}
+  {{- /* Retain: deleting a PVC keeps its volume and data; Delete: removes them. Omitted when unset, so Kubernetes applies its default (Delete). */}}
+  {{- with $c.reclaimPolicy }}
+reclaimPolicy: {{ . }}
+  {{- end }}
+  {{- /* when volumes are created: Immediate, or WaitForFirstConsumer (once a pod needs one, on that pod's node) */}}
+  {{- with $c.volumeBindingMode }}
+volumeBindingMode: {{ . }}
+  {{- end }}
+
+  {{- /* whether a PVC's size can be increased later; from the merged settings (betterMerge2 keeps an entry's explicit false over the default); only written if set anywhere */}}
+  {{- if not (kindIs "invalid" $c.allowVolumeExpansion) }}
+allowVolumeExpansion: {{ $c.allowVolumeExpansion }}
+  {{- end }}
+  {{- /* provisioner-specific settings, e.g. Piraeus's storage pool */}}
+  {{- with $params }}
+parameters:
+    {{- /* write the parameters map as YAML, indented 2 */}}
+    {{- toYaml . | nindent 2 }}
+  {{- end }}
+  {{- /* mount options for the volumes, if any */}}
+  {{- with $c.mountOptions }}
+mountOptions:
+    {{- /* write the list as YAML, indented 2 */}}
+    {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end }}

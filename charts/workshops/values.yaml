@@ -1,0 +1,710 @@
+# Setting names aren't checked: a misspelled setting is ignored and its default
+# used. Check the result with helm template. README "Checking values".
+
+# =============================================================================
+# deployments
+# One Deployment + one Service is created for each entry.
+# An entry is either a plain name (all defaults) or a map that overrides any of
+# the defaults below. Every field is optional except name in the map form.
+#
+#   name:          required when using the map form
+#
+#   Deployment                               default
+#   replicas:      pod count; 0 turns the deployment off, keeping its Service,
+#                  PVCs and data. README "Turning a deployment off".
+#                                            deploymentDefaults.replicas
+#   image:         map {repository, tag, digest, pullPolicy}; fields left out
+#                  come from the default.        deploymentDefaults.image
+#                  repository can be a full "repo:tag"; a non-empty tag then
+#                  replaces its tag, so {tag: "2.1"} changes just the tag.
+#   command:       list, replaces the image's ENTRYPOINT
+#                                            deploymentDefaults.command
+#   args:          list, replaces the image's CMD
+#                                            deploymentDefaults.args
+#                  If neither command nor args is set anywhere: sshd's start
+#                  command when sshd is enabled, else a bash command that just
+#                  keeps the container running until it's stopped.
+#   sshd:          an SSH server set up from a few settings: the login user,
+#                  sshd config, keys and host key are generated and mounted.
+#                  sshd is AUTHORIZATION only (which keys log in, to which home);
+#                  WHO the pod runs as is runAsUser / users below, not sshd.
+#                  Each field set here replaces deploymentDefaults.sshd's.
+#                  README "sshd".                deploymentDefaults.sshd
+#     enabled:     true = run sshd
+#     users:       the login users -- login config only: name, authorizedKeys,
+#                  homePVC (NO uid; that comes from the identity). EXACTLY ONE on
+#                  a non-root pod: a non-root sshd can only log in the user it runs
+#                  as (its uid is the pod's runAsUser). For several users run a
+#                  root pod (runAsUser: 0) and list each identity under the
+#                  deployment-level users: list, matched to a login entry by name.
+#                  Each sshd.users entry:
+#                    name:            required, a Linux user name
+#                    authorizedKeys:  the user's public keys
+#                    homePVC:         a PVC from the pvcs list to mount at
+#                                     /home/<name>
+#     rootAuthorizedKeys:  public keys that may log in as root (ssh root@...).
+#                  Works only on a root pod (runAsUser: 0) AND with at least one
+#                  key here; then root logs in with a key, never a password. Keys
+#                  here on a non-root pod stop the install (a non-root sshd can't
+#                  log in root); with [] root login is refused.
+#     hostKeySecret: name of the Secret holding ssh_host_ed25519_key (required)
+#     port:        the port sshd listens on inside the pod (null = 2222 on a
+#                  non-root pod, 22 on a root pod)
+#     service:     sshd's own Service (separate from the services list):
+#                  name (default ssh, so <release>-<deployment>-ssh), port
+#                  (default 22), portName (default ssh), and optionally type,
+#                  externalIPs and serviceName, as in a services entry.
+#                  Each field set here replaces deploymentDefaults.sshd.service's.
+#     extraConfig: sshd config lines; they come first, so they win over the
+#                  generated ones
+#   workingDir:    replaces the image's WORKDIR
+#                                            deploymentDefaults.workingDir
+#   timezone:      sets the TZ env var on the container, e.g. America/New_York
+#                  (a tz database name); "" = don't set TZ.
+#                                            deploymentDefaults.timezone
+#   egress:        the pod's egress policy (needs Cilium as the CNI). A map; a deployment's
+#                  egress merges OVER deploymentDefaults.egress, so a partial override
+#                  inherits the rest. README "Network egress".  deploymentDefaults.egress
+#     dns:         true (default) = allow DNS (UDP/TCP 53 to kube-dns) so names resolve;
+#                  false = no DNS.
+#     internet:    true (default) = pods may reach the internet (the outside world);
+#                  false = DNS only (no internet, unless dns is false too). Does not
+#                  affect pod-to-pod.
+#     kube-apiserver:   false (default) | true = allow the Kubernetes API server. It's its
+#                       own Cilium entity -- internet/world does NOT reach it. Port =
+#                       networkPolicy.apiserverPort.
+#     Pod-to-pod egress, three concentric scopes (all default false = none). Pick the
+#     smallest that fits: your own release, your namespace, or the whole cluster. Each
+#     LIST-ITEM target may add `ports: [...]` -- numbers, named CONTAINER ports (NOT the
+#     Service's port names), or {port, protocol} maps (TCP/UDP/SCTP) -- to narrow it; omit
+#     ports = all ports. The bool `true` form is all pods on all ports.
+#     currentRelease:   this release's own pods (an effective "sub-namespace"). false |
+#                       true (all of them) | a LIST of {deployment: NAME} targets, each a
+#                       deployment in THIS release (a same-named deployment of another
+#                       release is NOT matched):
+#                         - deployment: web          # this release's "web" deployment
+#                         - deployment: api          # ...narrowed to one port:
+#                           ports: [8080]
+#     currentNamespace: any pod in this release's namespace (other releases and non-chart
+#                       pods too). false | true (every pod in the namespace) | a LIST of
+#                       {matchLabels} targets:
+#                         - matchLabels: {app: db}   # same-namespace pods with these labels
+#     cluster:          cross-namespace / cluster-wide. false | true (every in-cluster
+#                       pod/Service) | a LIST of allowed targets, each a map:
+#                         - namespace: NS            # every pod in namespace NS
+#                         - namespace: NS            # pods in NS matching labels
+#                           matchLabels: {app: db}
+#                         - matchLabels: {app: db}   # pods in ANY namespace with labels
+#     services:         reach Kubernetes Services (Cilium toServices tracks their backend
+#                       pods). A LIST of {name | serviceLabels, namespace, ports}. A Service
+#                       is reached via its BACKENDS, so a public LoadBalancer/externalIPs
+#                       Service needs this too (world won't reach it):
+#                         - name: pg                 # Service "pg" in namespace "data"...
+#                           namespace: data
+#                           ports: [5432]            # ...on port 5432 only (else all ports)
+#                         - serviceLabels: {tier: cache}  # or match Services by label
+#                           namespace: shared
+#   restricted:    the default (true) = meet the Kubernetes "restricted" Pod
+#                  Security level; false opts out, for a pod that needs root.
+#                  Adds the required security settings to the pod and every
+#                  container, and stops the install for runAsUser: 0 (root).
+#                  README "Pod Security and the restricted switch".
+#                                            deploymentDefaults.restricted
+#   runAsUser:     numeric UID the pod runs as (0 = root), REQUIRED on every
+#                  deployment (set here or inherited from
+#                  deploymentDefaults.runAsUser). Everything derives from it: the
+#                  gid, the fsGroup that owns mounted volumes, and root-ness
+#                  (0 = root). So the image's USER never decides anything, and
+#                  there is no runAsGroup / fsGroup to set -- a non-root pod's
+#                  group IS its runAsUser, applied as runAsGroup and fsGroup
+#                  automatically (fsGroup makes mounted volumes writable without
+#                  root). Must not be 0 with restricted: true.
+#                                            deploymentDefaults.runAsUser
+#   users:         ROOT pod only (runAsUser: 0): the identity list, one
+#                  {name, uid} per login user (a single runAsUser can't carry
+#                  several). Each user's gid is its uid. Joined to sshd.users by
+#                  name. A non-root pod has no users list -- its one identity is
+#                  runAsUser.                 deploymentDefaults.users
+#   resources:     requests/limits map; {} = none. Merged OVER deploymentDefaults.resources
+#                  (a non-empty partial override inherits the default's other keys); {} or
+#                  null clears it.                deploymentDefaults.resources
+#   nodeSelector:  map of node labels the pod must match; {} = any node. Pin pods
+#                  to a node with it, e.g. to share a ReadWriteOnce PVC across
+#                  deployments (they must co-locate). Merged OVER the default (a partial
+#                  override inherits the rest); {} or null clears it. README "Access modes".
+#                                            deploymentDefaults.nodeSelector
+#   pvcs:          PVCs to mount; [] = none  deploymentDefaults.pvcs
+#                  Each item is a PVC name, or a map {name, mountPath, subPath,
+#                  readOnly}. Every name must be in the `pvcs` list below.
+#                  mountPath = where the volume appears INSIDE THE CONTAINER
+#                  (default: <deploymentDefaults.mountPathBase>/<name>, e.g.
+#                  /media/home). For a localPath PVC, the files really live on
+#                  the node at the PVC's localPath.path.
+#   configMaps:    configMaps to mount; [] = none
+#                                            deploymentDefaults.configMaps
+#   secrets:       secrets to mount; [] = none
+#                                            deploymentDefaults.secrets
+#                  Each item is a map naming a configMap/secret from the lists
+#                  below, with EITHER
+#                    mountPath: a folder; every file in it appears there
+#                  OR
+#                    items: single files, each placed at its own path:
+#                      - key: file name in the configMap/secret
+#                        mountPath: full path of the file in the container
+#                        mode: permissions, e.g. 0600 (default: defaultMode)
+#                  and optionally defaultMode: permissions for all its files
+#                  (default: configMapDefaults/secretDefaults.defaultMode),
+#                  and existing: true for one made outside this chart (e.g.
+#                  with kubectl): used by its exact name, not <release>-<name>,
+#                  and the chart can't check its files or restart pods when it
+#                  changes.
+#                  Files are read-only. Pods restart automatically when the
+#                  contents change.
+#
+#   services:      the deployment's Services; [] = none (sshd adds its own)
+#                  README "Services and ports".  deploymentDefaults.services
+#                  Each entry is one Service:
+#                    name:        required: lowercase letters, digits, '-';
+#                                 the Service is <release>-<deployment>-<name>
+#                    ports:       required, one or more:
+#                      - name:          required: up to 15 lowercase letters,
+#                                       digits, '-', with at least one letter
+#                        port:          required: what clients connect to
+#                        containerPort: what the app listens on (default: port)
+#                        protocol:      TCP | UDP | SCTP (default:
+#                                       serviceDefaults.protocol)
+#                    type:        ClusterIP | NodePort | LoadBalancer
+#                                                 serviceDefaults.type
+#                    externalIPs: IPs it also accepts traffic on; [] = none
+#                                                 serviceDefaults.externalIPs
+#                    serviceName: the full name instead; {release},
+#                                 {deployment}, {service} and {namespace} are
+#                                 filled in             serviceDefaults.name
+#                  The container declares every port, once per port name.
+# =============================================================================
+deployments: []
+# deployments:
+#   - name: api
+#     sshd: {enabled: false}   # not an SSH box: no sshd
+#     services:
+#       - name: web            # Service <release>-api-web
+#         type: LoadBalancer
+#         externalIPs:         # replaces serviceDefaults.externalIPs here
+#           - 192.168.1.50
+#         ports:
+#           - name: http
+#             port: 8080         # clients connect to 8080...
+#             containerPort: 3000   # ...the app listens on 3000
+#       - name: internal       # a second Service, inside the cluster only
+#         ports:
+#           - name: metrics
+#             port: 9100
+#     image:
+#       repository: ghcr.io/acme/api
+#       tag: "2.4.1"
+#     pvcs:
+#       - name: data
+#         mountPath: /var/lib/data
+#
+#   - name: worker
+#     sshd: {enabled: false}
+#     services:
+#       - name: jobs
+#         externalIPs: []      # no external IPs, even if a default is set
+#         ports:
+#           - name: jobs
+#             port: 9000
+#             protocol: UDP
+#     image:
+#       repository: ghcr.io/acme/worker:latest   # a full "repo:tag" works here
+#     command: ["/app/worker"]
+#     args: ["--queue", "jobs", "--concurrency", "4"]
+#     workingDir: /app
+#     runAsUser: 1000          # the pod's uid; its gid and fsGroup are 1000 too
+#                              # (no runAsGroup/fsGroup to set -- they're derived)
+#     pvcs:
+#       - name: data
+#         mountPath: /data
+#       - cache                # plain name: mounted at /media/cache
+#       - name: home
+#         mountPath: /home/ubuntu  # ~ in home's init.script = /home/ubuntu
+#       - name: logs
+#         mountPath: /var/log/worker   # INSIDE the container: the app writes here...
+#         readOnly: false              # ...and the files land on worker-node-1's
+#                                      # disk at /media/disks/logs (see pvcs: logs)
+#
+#   - frontend                 # plain name = all defaults: an sshd box like test
+#                              # (with the keys and host key in deploymentDefaults.sshd)
+#
+#   # SSH box: sshd runs as user username (a non-root pod, runAsUser 1000 from
+#   # deploymentDefaults); passwd, group, sshd config and keys are generated: README "sshd"
+#   - name: test
+#     # runAsUser: 1000        # the uid username logs in as; inherited from
+#                              # deploymentDefaults.runAsUser, so usually left out
+#     sshd:
+#       users:                   # exactly one user on a non-root pod
+#         - name: username       # logs in as uid 1000 (the pod's runAsUser)
+#           authorizedKeys:
+#             - ssh-ed25519 AAAA...replace-with-your-public-key... you@laptop
+#           homePVC: username-home    # mounted at /home/username (see pvcs)
+#       hostKeySecret: new-yankee-workshop-host-keys   # made with kubectl: README "Host key"
+#     # Its username-home PVC's init.script runs as username (uid 1000, derived),
+#     # and the fsGroup the chart sets makes the home writable -- no init.chown, so
+#     # this stays restricted (the default). README "Home folder ownership".
+#
+#   # SSH box running as root: port 22, several users, and root login too. A root
+#   # pod (runAsUser: 0) is what allows more than one login user; it is NOT
+#   # restricted, so set restricted: false.
+#   - name: admin
+#     runAsUser: 0             # root pod: sshd runs as root and can log in many users
+#     restricted: false        # root needs this (restricted forbids root)
+#     users:                   # the identity list: one {name, uid} per user
+#       - {name: username, uid: 1000}
+#       - {name: alice,    uid: 1001}   # gid 1001, home /home/alice
+#     sshd:
+#       service:
+#         type: LoadBalancer     # reachable from outside; only sshd's Service
+#       users:                   # login config, matched to the identities by name
+#         - name: username
+#           authorizedKeys:
+#             - ssh-ed25519 AAAA...replace-with-your-public-key... you@laptop
+#           homePVC: username-home   # chown it with init.chown: true (see pvcs)
+#         - name: alice
+#           authorizedKeys:
+#             - ssh-ed25519 AAAA...alice's-public-key... alice@laptop
+#           homePVC: alice-home
+#       rootAuthorizedKeys:      # lets these keys log in as root (needs runAsUser: 0);
+#                                # leave out for no root login
+#         - ssh-ed25519 AAAA...replace-with-your-public-key... you@laptop
+#       hostKeySecret: new-yankee-workshop-host-keys
+#
+#   # Debugging this pod as root: README "Debugging as root"
+
+
+# =============================================================================
+# pvcs
+# One PersistentVolumeClaim is created for each entry.
+# An entry is either a plain name (all pvcDefaults) or a map with any of:
+#
+#   name:             required when using the map form
+#   size, accessModes, storageClassName, annotations   (override pvcDefaults)
+#                     storageClassName can name a class the cluster-settings chart
+#                     creates, e.g. one with reclaimPolicy: Retain. It can't be
+#                     changed on an existing PVC. README "Keeping data: reclaim
+#                     policy".
+#   keep:             true = Helm never deletes this PVC: not on helm uninstall,
+#                     and not when you remove it from this list. Also applies to
+#                     its local-path PV. false = deleted like everything else.
+#                     README "Keeping PVCs".           pvcDefaults.keep
+#   protect:          true = label the PVC workshops/protect: "true" (its local-path
+#                     PV too). A deletion-blocking admission policy, installed
+#                     separately, then refuses every delete of it, kubectl
+#                     included. The label alone does nothing. A keep: false PVC
+#                     must have protect: false; any protect: true left on it
+#                     (from the entry or pvcDefaults) stops the install.
+#                     README "Protecting PVCs from deletion".  pvcDefaults.protect
+#   init:             a block of one-time PVC-setup settings, run by a per-PVC init Job
+#                     (one Job, not one per pod) before any deployment that mounts the
+#                     PVC starts. Omit it for a PVC that needs no setup. Keys under init::
+#     script:         shell script run ONCE, the first time the PVC is set up. ~ means
+#                     the PVC's mount point. The Job writes a marker in the PVC root,
+#                     named free of chart/release/namespace so a reused PVC is still
+#                     recognised:
+#                       .pvc-init-started  written when the Job begins the init
+#                       .pvc-init-done     holds a hash of the init settings, written on
+#                                          success; while present and matching, init is
+#                                          skipped
+#                     If the Job starts but does not finish (started present, done
+#                     absent), init is NOT retried automatically -- inspect the volume,
+#                     then delete both markers and the Job to retry. Each deployment that
+#                     mounts the PVC gets a small wait-gate init container that blocks
+#                     until .pvc-init-done records the current settings, so the app never
+#                     starts on an un-initialized or stale volume. README "init.script
+#                     and init.chown".
+#     chown:          numeric "UID:GID" (or just UID) to give the PVC's contents to,
+#                     e.g. "1001:1001", or true to derive it from the PVC's home user
+#                     (its homePVC login uid, as UID:UID). Done once, with chown -R,
+#                     after init.script (if any), by the init Job, which runs as ROOT.
+#                     So an init.chown PVC must be mounted ONLY by root pods
+#                     (runAsUser: 0): a non-root pod owns its volume through fsGroup,
+#                     and would re-chgrp (undo) the chown. For a non-root pod's home,
+#                     don't use init.chown at all -- the fsGroup the chart sets makes
+#                     the volume writable, and the init.script Job runs as that user.
+#                     README "Home folder ownership".
+#     runAsUser:      numeric non-root UID the init Job runs as -- ONLY for an orphan
+#                     init.script PVC that NO deployment mounts (pre-provisioning).
+#                     When a deployment does mount the PVC, the init Job's uid is
+#                     DERIVED from that (non-root) deployment's runAsUser, so you
+#                     don't set it. Can't be combined with init.chown (that runs as
+#                     root).
+#     image:          image the init Job runs in. Default: deploymentDefaults.image, so
+#                     the init.script has the app's tools. Set per PVC, e.g.
+#                     image: {repository: busybox} for a chown-only PVC.
+#     jobTTL:         seconds after the init Job finishes before Kubernetes deletes it
+#                     (ttlSecondsAfterFinished). Default: unset = the completed Job
+#                     lingers as a record.
+#     egress:         egress policy for this PVC's init Job -- same shape as a deployment's
+#                     egress, a map {dns, internet, kube-apiserver, currentRelease,
+#                     currentNamespace, cluster, services}. Merges over pvcDefaults.init.egress,
+#                     then deploymentDefaults.egress. Needs Cilium. README "Network egress".
+#                       dns:      DNS, so init.script resolves names
+#                       internet: the internet (apt / curl / git clone from init.script)
+#                       currentRelease / currentNamespace / cluster: in-cluster targets,
+#                         the same three concentric scopes as a deployment's egress
+#   localPath:        back the PVC with a PersistentVolume on a node's disk,
+#                     created by this chart and bound to this PVC only.
+#                     Omitted fields come from localPathDefaults:
+#     path:           directory ON THE HOST NODE where the data is stored (required).
+#                     This is NOT the path inside the container; that is set
+#                     per deployment with mountPath (deployments[].pvcs[].mountPath)
+#     node:           host node that path is on; required for both types (the
+#                     volume is pinned to it, so the data stays reachable)
+#     type:           local | hostPath
+#     hostPathType:   for hostPath, e.g. DirectoryOrCreate
+#     reclaimPolicy:  Retain | Delete
+# =============================================================================
+pvcs: []
+# pvcs:
+#   - name: data
+#     size: 20Gi
+#     storageClassName: fast-ssd
+#     accessModes:
+#       - ReadWriteMany        # override example only; slow and buggy with Piraeus,
+#                              # see the note on pvcDefaults.accessModes
+#
+#   - cache                    # plain name = all pvcDefaults
+#
+#   - name: username-home           # home folder for the non-root sshd example (test)
+#     size: 2Gi
+#     init:
+#       # No init.chown: the non-root pod (uid 1000) owns this volume through the
+#       # fsGroup the chart sets, and this init.script Job runs as username (uid 1000,
+#       # derived from the mounting deployment). So it stays restricted (the default).
+#       script: |
+#         touch ~/.sudo_as_admin_successful
+#         touch ~/.hushlogin
+#         cp /etc/skel/.bashrc ~/
+#
+#   - name: alice-home              # home folder for the ROOT sshd example (admin)
+#     size: 2Gi
+#     init:
+#       chown: true            # a root pod's user: chown the home to alice (uid 1001),
+#                              # derived from the homePVC -> user link. Root init Job.
+#
+#   - name: home
+#     size: 2Gi
+#     init:
+#       script: |              # runs once as the mounting deployment's user (its runAsUser)
+#         touch ~/.sudo_as_admin_successful
+#         touch ~/.hushlogin
+#         cp /etc/skel/.bashrc ~/
+#
+#   # local-path PVC: the data lives in a directory on one node's disk.
+#   # Host path vs container path, node pinning: README "Local-path volumes"
+#   - name: logs
+#     size: 5Gi
+#     localPath:
+#       path: /media/disks/logs  # ON THE HOST: directory on worker-node-1's disk
+#       node: worker-node-1      # the host that directory is on
+#       # type: hostPath         # creates the host directory (node still required)
+
+
+# =============================================================================
+# configMaps
+# One ConfigMap is created for each entry, named <release>-<name>.
+# Mount them in a deployment with its `configMaps` list (see deployments).
+#
+#   name:          required
+#   data:          files: file name -> contents (use | for multi-line contents)
+#   annotations:   map                       configMapDefaults.annotations
+# =============================================================================
+configMaps: []
+# configMaps:
+#   - name: app-config
+#     data:
+#       settings.yaml: |
+#         log-level: info
+#         listen: 0.0.0.0:8080
+#
+#   # (sshd's passwd, group and config are generated by the sshd settings, so
+#   # they don't need entries here: README "sshd")
+
+
+# =============================================================================
+# secrets
+# One Secret is created for each entry, named <release>-<name>.
+# Mount them in a deployment with its `secrets` list (see deployments).
+# Keep real secrets out of this file: README "ConfigMaps and Secrets".
+#
+#   name:          required
+#   stringData:    files as plain text: file name -> contents
+#   data:          files already base64-encoded: file name -> contents
+#   type:          e.g. Opaque               secretDefaults.type
+#   annotations:   map                       secretDefaults.annotations
+# =============================================================================
+secrets: []
+# secrets:
+#   # sshd's host key, made by this chart: then set
+#   # sshd.hostKeySecret: <release>-host-keys. Or make the Secret with kubectl
+#   # instead of this entry: README "Host key"
+#   - name: host-keys
+#     stringData:
+#       # paste the key file, every line indented the same: README "Host key"
+#       ssh_host_ed25519_key: |
+#         -----BEGIN OPENSSH PRIVATE KEY-----
+#         ...contents of ssh_host_ed25519_key...
+#         -----END OPENSSH PRIVATE KEY-----
+
+
+# =============================================================================
+# networkPolicy
+# Cluster-wide network policy settings. (The per-deployment egress block --
+# {dns, internet, kube-apiserver, currentRelease, currentNamespace, cluster, services} --
+# lives in deploymentDefaults / each deployment.)
+# Needs Cilium as the CNI. README "Network egress".
+# =============================================================================
+networkPolicy:
+  safetyNet: true    # true (default) = add a namespace-wide default-deny-egress
+                     # backstop, so a pod with no per-deployment policy (or one
+                     # that failed to render) gets NO egress at all -- DNS
+                     # included -- instead of unrestricted egress. It only
+                     # enables default-deny; the per-deployment allows still
+                     # apply, so it never overrides them. Applies to every pod in
+                     # the namespace, so give the chart its own namespace. Needs
+                     # Cilium as the CNI. README "Network egress"
+  dns:                 # where the dns: true allow points (port is always 53
+                       # UDP/TCP). Defaults to kube-dns in kube-system; override
+                       # for CoreDNS with different labels, a different namespace,
+                       # node-local DNS, etc.
+    namespace: kube-system
+    matchLabels:
+      k8s-app: kube-dns
+  apiserverPort: 6443  # the TCP port egress.kube-apiserver allows. 6443 is the kubeadm
+                       # default; many managed clusters use 443. Set "" (or null/0) to
+                       # allow ANY port to the kube-apiserver entity.
+
+
+# =============================================================================
+# deletionProtection
+# =============================================================================
+# The label the workshops chart puts on protected PVCs (pvcDefaults.protect) and
+# their PVs. It MUST match cluster-settings' deletionProtection.label, or the
+# admission policy won't recognize the objects -- change both together.
+deletionProtection:
+  label: workshops/protect
+
+
+
+
+# =============================================================================
+# Defaults
+# =============================================================================
+
+# Applied to every deployment unless the entry overrides it
+deploymentDefaults:
+  replicas: 1
+  automountServiceAccountToken: false  # false (default) = don't mount the default
+                     # ServiceAccount token; the workspace pods don't use the
+                     # Kubernetes API. Set true on a deployment that needs it.
+  restricted: true   # DEFAULT. Meets the Kubernetes "restricted" Pod
+                     # Security level: adds runAsNonRoot, the runtime's
+                     # default seccomp filter (seccompProfile
+                     # RuntimeDefault), no privilege escalation (sudo/setuid
+                     # stop working), and all Linux capabilities dropped --
+                     # and refuses runAsUser: 0 (root).
+                     #
+                     # The non-root UID restricted needs is just runAsUser,
+                     # which is required on every deployment regardless of
+                     # restricted (defaulted to 1000 in deploymentDefaults.
+                     # runAsUser) -- so there is nothing extra to set here,
+                     # and the image's USER never decides anything. A root
+                     # init.chown can't run under restricted (mount such a
+                     # PVC only on a root pod; a non-root pod's fsGroup owns
+                     # its volumes instead). Set restricted: false for a pod
+                     # that needs root, sudo/setuid, or a privileged (<1024)
+                     # port.
+                     # README "Pod Security and the restricted switch"
+  egress:              # the pod's egress policy. A deployment's own egress merges
+                       # OVER this block (betterMerge2), so a partial override inherits
+                       # the rest. Needs Cilium as the CNI. README "Network egress".
+    dns: true          # true (default) = allow DNS (UDP/TCP 53 to kube-dns) so names
+                       # resolve; false = no DNS.
+    internet: true     # true (default) = pods may reach the internet (the outside
+                       # world); false = DNS only (no internet, unless dns is false
+                       # too). Does not affect pod-to-pod.
+    kube-apiserver: false  # true = allow the Kubernetes API server. It is its OWN Cilium
+                       # entity -- internet/world does NOT reach it, and neither does
+                       # cluster/currentNamespace (those reach pods; the apiserver is not a
+                       # pod). Port = networkPolicy.apiserverPort. Covers init Jobs too.
+    # Pod-to-pod egress in three concentric scopes, all default false (no pod-to-pod).
+    # Pick the smallest that fits: your own release, your namespace, or the cluster. Each
+    # LIST-ITEM target below may add `ports: [...]` -- numbers, named CONTAINER ports, or
+    # {port, protocol} maps (TCP/UDP/SCTP) -- to narrow it; omit ports = all ports. The
+    # bool `true` form is all pods on all ports.
+    currentRelease: false    # this release's own pods -- an effective "sub-namespace"
+                             # inside the namespace. false (default) = none; true = all
+                             # of this release's pods; or a list of {deployment: NAME}
+                             # targets (a deployment in THIS release -- a same-named
+                             # deployment of another release is NOT matched).
+    currentNamespace: false  # any pod in this release's namespace (other releases and
+                             # non-chart pods included). false (default) = none; true =
+                             # every pod in the namespace; or a list of
+                             # {matchLabels: {...}} targets (same namespace, by label).
+    cluster: false     # cross-namespace / cluster-wide. false (default) = none; true =
+                       # every in-cluster pod/Service; or a list of targets, each a map:
+                       # {namespace: NS} (optionally with matchLabels: {...}), or
+                       # {matchLabels: {...}} (pods in ANY namespace with those labels).
+    services: []       # reach Kubernetes Services (Cilium toServices tracks their backend
+                       # pods). A list of {name: SVC} or {serviceLabels: {...}} items, each
+                       # with an optional namespace (default this release's) and ports.
+                       # [] (default) = none. A Service is reached via its BACKEND pods, so
+                       # even a public LoadBalancer/externalIPs Service needs this -- world
+                       # does NOT reach it. Narrow ports or you allow every backend port.
+  # repository can be a full "repo:tag"; keep tag "" unless you want it to
+  # replace that tag. README "Images and pull policy". toolbox:latest must be
+  # in a registry your nodes can pull from (without a registry prefix, that's
+  # Docker Hub) or already on the nodes.
+  image:
+    repository: toolbox:latest
+    tag: ""
+    pullPolicy: IfNotPresent
+  # image for the small wait-gate init container a pod gets for each PVC it mounts
+  # that has an init.script or init.chown; it only polls the init marker, so it needs
+  # almost nothing. Override for air-gapped or private-registry clusters.
+  initWaitImage: busybox
+  command: []        # empty (and args empty) = sshd's start command (with its start-up
+                     # check: README "sshd start-up check") when sshd is
+                     # enabled, else a bash command that keeps the container running
+  args: []           # empty = use the image's CMD (or the command above's)
+  workingDir: ""     # empty = use the image's WORKDIR
+  timezone: America/New_York   # sets the TZ env var on the container; a tz
+                               # database name like America/New_York or
+                               # Europe/London. "" = don't set TZ (the container
+                               # keeps its own default, usually UTC)
+
+  # The numeric uid every deployment runs as (0 = root), required on every
+  # deployment. The gid, fsGroup and volume group all derive from it, so the
+  # image's USER never decides anything. 1000 is a chart-wide default so a plain
+  # sshd box works out of the box; a deployment overrides it (e.g. runAsUser: 0
+  # for a root pod, which then lists its login users under its users: list).
+  # runAsGroup and fsGroup are NOT settable -- the group is runAsUser.
+  runAsUser: 1000
+
+  # users: the deployment-level identity list for a ROOT pod only (runAsUser: 0):
+  # one {name, uid} per login user, since a single runAsUser can't carry several.
+  # Each user's gid is its uid. A non-root pod has no users list (its one identity
+  # is runAsUser). Set this on the root deployment, not here. Default: none.
+  users: []
+
+  resources: {}      # {} = no requests/limits
+  # resources:
+  #   requests:
+  #     cpu: 100m
+  #     memory: 128Mi
+  #   limits:
+  #     memory: 256Mi
+  nodeSelector: {}   # {} = schedule on any node. A map of node labels the pod must
+                     # match pins it to matching nodes, e.g.
+                     # {kubernetes.io/hostname: node-1} to co-locate pods that
+                     # share a ReadWriteOnce PVC. See also README "Access modes"
+  pvcs: []           # PVCs every deployment mounts, unless the entry has its own pvcs
+  # pvcs:
+  #   - home
+  mountPathBase: /media   # a mount without mountPath goes to <mountPathBase>/<pvc name>
+  services: []       # Services every deployment gets, unless the entry has its own list
+                     # (sshd adds its own Service on top)
+  configMaps: []     # configMaps every deployment mounts, unless the entry has its own
+  secrets: []        # secrets every deployment mounts, unless the entry has its own
+  # SSH server, on by default. Each field a deployment's own sshd block sets
+  # replaces the one here. README "sshd".
+  sshd:
+    enabled: true
+    # The login users: login config only -- name, authorizedKeys, homePVC. The uid
+    # is NOT set here: a non-root pod's one user takes runAsUser; a root pod's users
+    # take their uid from the deployment-level users list, matched by name. EXACTLY
+    # ONE user with a non-root pod, since a non-root sshd can only log in the user it
+    # runs as; several users need a root pod (runAsUser: 0). A deployment's own users
+    # list replaces this one.
+    users:
+      - name: username
+        authorizedKeys: []       # the user's public keys
+        # homePVC: username-home # a PVC from the pvcs list to mount at /home/<name>
+
+    # Public keys that may log in as root (ssh root@<host>). Root login works only
+    # when BOTH are true:
+    #   - the pod runs as root (runAsUser: 0). Keys here on a non-root pod stop the
+    #     install, since a non-root sshd can't log in root. Keys set here in
+    #     deploymentDefaults reach every deployment, so put root's keys on the root
+    #     deployments instead (or clear them per deployment with rootAuthorizedKeys: [])
+    #   - at least one key is listed here; with [] root login is refused
+    # Root then logs in with one of these keys only, never with a password. Like
+    # any user, you connect to the deployment's sshd Service,
+    # <release>-<deployment>-ssh, on port 22 (see sshd.service below; e.g.
+    # kubectl port-forward svc/<that name> 2222:22, then ssh -p 2222 root@localhost).
+
+    rootAuthorizedKeys: []
+    hostKeySecret: ""  # name of the Secret holding ssh_host_ed25519_key; required
+    port: null         # sshd's port inside the pod; null = 2222 (non-root pod) or 22 (root pod)
+    service:           # sshd's own Service: <release>-<deployment>-<name>
+      name: ssh
+      port: 22         # what clients connect to
+      portName: ssh
+      # type, externalIPs, serviceName: as in a services entry; default serviceDefaults
+    extraConfig: ""    # extra sshd config lines; they come first, so they win
+
+# Applied to every Service (sshd's too) unless its entry overrides it
+serviceDefaults:
+  name: "{release}-{deployment}-{service}"   # {release}, {deployment}, {service}, {namespace} are filled in
+  type: ClusterIP
+  protocol: TCP      # for ports that don't set their own
+  externalIPs: []    # IPs every Service also accepts traffic on, unless the entry overrides
+  # externalIPs:
+  #   - 192.168.1.10
+
+# Applied to every configMap, and to its mounts unless they override it
+configMapDefaults:
+  defaultMode: 0644  # file permissions when mounted (YAML reads 0644 as octal)
+  annotations: {}
+
+# Applied to every secret, and to its mounts unless they override it
+secretDefaults:
+  type: Opaque
+  defaultMode: 0644  # file permissions when mounted
+  annotations: {}
+
+# Applied to every PVC unless the entry overrides it
+pvcDefaults:
+  # Keep ReadWriteOnce. ReadWriteMany is slow and buggy with Piraeus, so avoid it
+  # unless a PVC truly must be written from pods on different nodes at once.
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+  storageClassName: ""   # empty = cluster default (for localPath PVCs: binds with no class)
+  keep: true         # Helm never deletes PVCs (or their local-path PVs): not on
+                     # uninstall, not when removed from the pvcs list. Delete one
+                     # on purpose with kubectl. README "Keeping PVCs"
+  protect: true      # label PVCs workshops/protect: "true" for a deletion-blocking
+                     # policy (installed separately); no effect without it.
+                     # A keep: false PVC must set protect: false, or the install
+                     # stops. README "Protecting PVCs from deletion"
+  # keep and protect default to true when set neither here nor on an entry (so a
+  # PVC is kept and protected unless you opt out). An explicit false is honored.
+  annotations: {}
+  # init: site-wide defaults for every PVC's init-Job EGRESS (its network policy). Only the egress
+  #       sub-block is read here -- init.script / init.chown are never defaulted (they set up one
+  #       specific volume, so they stay per-PVC). Each key is overridden by a PVC's own
+  #       init.egress.<key>, and itself overrides deploymentDefaults.egress. Needs Cilium.
+  #       README "Network egress".
+  # init:
+  #   egress:
+  #     internet: false      # e.g. no internet for any init Job unless a PVC re-enables it
+  #     dns: true
+  #     currentRelease: false   # this release's pods (true | list of {deployment: NAME})
+  #     currentNamespace: false # pods in this namespace (true | list of {matchLabels})
+  #     cluster: false          # cross-namespace (true | list of {namespace}|{matchLabels})
+
+# Applied to PVC entries that use localPath
+localPathDefaults:
+  type: local                 # `local` needs the directory to already exist
+  hostPathType: DirectoryOrCreate
+  reclaimPolicy: Retain       # keep data on disk when the PVC is deleted

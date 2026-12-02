@@ -1,0 +1,234 @@
+#!/bin/bash
+
+# build-images builds the toolbox base image and the dev-agent images
+# (opencode, pi, claude) layered on top of it, all tagged with one run tag.
+#
+# The run tag is derived from THIS working directory's git state (no remote
+# branches, no PRs): <branch>-<short-commit>, plus -dirty-<YYYYMMDDHHMMSS>
+# when tracked files are modified (untracked-only trees do not count).
+# Override it with --tag.
+#
+# Dependent images follow the base tag automatically: each dependent build
+# is passed --build-arg BASE_IMAGE / BASE_IMAGE_VERSION, which its
+# Dockerfile's `FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}` consumes. So one
+# run tags toolbox/opencode/pi/claude with the same tag and layers each
+# dependent on this run's base image.
+#
+# Build graph (also the build order):
+#   toolbox   (FROM ubuntu:24.04, pinned by digest)
+#   |- opencode  (FROM toolbox:<tag>)
+#   |  \- claude  (FROM opencode:<tag>)
+#   \- pi         (FROM toolbox:<tag>)
+#
+# Usage:
+#   ./build-images [options]
+#
+# Options:
+#   --tag TAG     Tag every image TAG instead of the derived tag. TAG must be a
+#                 valid docker tag (unlike the derived tag, it is not coerced).
+#   --registry PREFIX
+#                 Name prefix for every image, overriding $REGISTRY. A trailing
+#                 slash is optional; pass '' for no registry.
+#   --tool CMD    Container CLI to use, overriding $CONTAINER_TOOL/$DOCKER. May
+#                 be multi-word, e.g. "sudo docker".
+#   --push        docker push each image after building (needs a registry).
+#   --no-cache    Pass --no-cache to every build.
+#   --dry-run     Print the build commands without running them.
+#   -h, --help    Show this help.
+#
+# Environment:
+#   CONTAINER_TOOL / DOCKER   Container CLI (default: docker; may be multi-word,
+#                             e.g. "sudo docker"). --tool overrides.
+#   REGISTRY                  Default name prefix for every image, e.g.
+#                             `my.reg/myorg/`. A trailing slash is optional.
+#                             --registry overrides it.
+
+set -euo pipefail
+
+TOOL="${CONTAINER_TOOL:-${DOCKER:-docker}}"
+REGISTRY="${REGISTRY:-}"
+
+# usage prints the script's help by reprinting this file's own header comment
+# block. `"$0"` is the path this script was invoked as, so `sed "$0"` reads the
+# script file off disk -- it is reading ITSELF. There is nothing magic about
+# that: a running script is just an ordinary readable file on disk. It prints
+# line 3 to just before `set -euo`, with the leading `# ` stripped, so the
+# comment at the top of the file IS the --help text (no second copy to keep in
+# sync). Positional: it assumes the header starts on line 3 and that `set -euo`
+# is the first line after it. The inner sed drops that trailing `set -euo` line
+# ($d) and uncomments the rest (`# ?` so blank `#` lines stay blank).
+usage() { sed -n '3,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+
+# print writes a highlighted status line to stderr.
+print() { printf '\033[0;32m%s\033[0m\n' "$1" >&2; }
+
+# run echoes a command, then runs it unless --dry-run is set.
+run() {
+  printf '+ ' >&2; printf '%q ' "$@" >&2; printf '\n' >&2
+  [ "$DRY_RUN" = yes ] && return 0
+  "$@"
+}
+
+# sanitize reduces a string to a valid docker tag: chars outside
+# [A-Za-z0-9_.-] become '-', leading non-[A-Za-z0-9_] chars are dropped, and
+# it is capped at 128 chars. Falls back to $2 if the result is empty.
+sanitize() {
+  local s
+  s="$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '-')"
+  while [ -n "$s" ]; do
+    case "$s" in
+      [!A-Za-z0-9_]*) s="${s#?}" ;;
+      *) break ;;
+    esac
+  done
+  s="${s:0:128}"
+  [ -z "$s" ] && s="${2-}"
+  printf '%s' "$s"
+}
+
+# derive_tag computes the run tag from the repo at $REPO_ROOT:
+# <branch>-<short-commit>, with -dirty-<timestamp> for modified tracked
+# files. Falls back to "local" if git cannot describe the tree.
+derive_tag() {
+  local t branch
+  t="$(git -C "$REPO_ROOT" describe --always --dirty --match='__no_such_tag__' 2>/dev/null || true)"
+  [ -z "$t" ] && { printf 'local'; return; }
+  if [ "${t%-dirty}" != "$t" ]; then t="${t}-$(date +%Y%m%d%H%M%S)"; fi
+  branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  [ "${#branch}" -gt 80 ] && branch="${branch:0:80}"
+  if [ -n "$branch" ] && [ "$branch" != HEAD ]; then t="${branch}-${t}"; fi
+  sanitize "$t" local
+}
+
+# is_valid_tag succeeds if $1 is a valid docker tag: starts with [A-Za-z0-9_],
+# then up to 127 more of [A-Za-z0-9_.-] (128 chars max). Unlike sanitize, it
+# only checks -- it does not modify.
+is_valid_tag() {
+  case "$1" in
+    '' | [!A-Za-z0-9_]* | *[!A-Za-z0-9_.-]* ) return 1 ;;
+  esac
+  [ "${#1}" -le 128 ]
+}
+
+# Parse options.
+TAG=""
+PUSH=no
+NO_CACHE=no
+DRY_RUN=no
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tag)
+      if [ $# -lt 2 ] || [ -z "${2-}" ]; then echo "--tag requires a value" >&2; exit 2; fi
+      TAG="$2"; shift 2 ;;
+    --registry)
+      if [ $# -lt 2 ]; then echo "--registry requires a value (use '' for no registry)" >&2; exit 2; fi
+      # '' is the supported "no registry" value, but a dash-leading value is a
+      # following option the parser would otherwise swallow (e.g. `--registry
+      # --push` setting REGISTRY=--push). A registry prefix never starts with '-'.
+      case "$2" in -*) echo "--registry needs a value, not the option '$2' (use '' for no registry)" >&2; exit 2 ;; esac
+      REGISTRY="$2"; shift 2 ;;
+    --tool)
+      if [ $# -lt 2 ] || [ -z "${2-}" ]; then echo "--tool requires a value" >&2; exit 2; fi
+      TOOL="$2"; shift 2 ;;
+    --push)     PUSH=yes; shift ;;
+    --no-cache) NO_CACHE=yes; shift ;;
+    --dry-run)  DRY_RUN=yes; shift ;;
+    -h|--help)  usage; exit 0 ;;
+    *)          echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+# Normalize the registry prefix to end with exactly one '/', so REGISTRY and
+# --registry both work with or without a trailing slash; empty stays empty.
+if [ -n "$REGISTRY" ]; then REGISTRY="${REGISTRY%/}/"; fi
+
+# A push needs a registry. With no prefix an image is just `toolbox:TAG`, and
+# `docker push toolbox:TAG` targets docker.io/library/toolbox -- Docker Hub's
+# official-images namespace, never what's intended -- so refuse --push with no
+# registry instead of pushing to the wrong place. Fires even under --dry-run:
+# there is nothing useful to preview about a push that must not happen.
+if [ "$PUSH" = yes ] && [ -z "$REGISTRY" ]; then
+  echo "--push needs a registry: pass --registry PREFIX or set \$REGISTRY (an empty registry would push to docker.io/library/<name>)" >&2
+  exit 2
+fi
+
+# Resolve the repo root from the script's own location, so it runs from any CWD.
+# The build context is the images/ dir (DF_DIR), so toolbox's `COPY keys/...`
+# finds the committed keys at images/keys/.
+REPO_ROOT="$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)"
+DF_DIR="$REPO_ROOT/images"
+
+# An explicit --tag is used verbatim but must be a valid docker tag (reject it,
+# don't silently coerce). With no --tag, derive_tag computes and sanitizes one.
+if [ -n "$TAG" ]; then
+  if ! is_valid_tag "$TAG"; then
+    echo "--tag '$TAG' is not a valid docker tag: start with a letter, digit or '_', then letters/digits/'_'/'.'/'-', up to 128 chars" >&2
+    exit 2
+  fi
+else
+  TAG="$(derive_tag)"
+fi
+
+# Split the (possibly multi-word, e.g. "sudo docker") tool string into an array
+# so each word is its own argument -- a quoted scalar would be one binary name.
+# $CONTAINER_TOOL / $DOCKER / --tool all feed $TOOL.
+read -ra TOOL_CMD <<< "$TOOL"
+
+# Prefer `buildx build --load` for BuildKit's cleaner output and to load the
+# image into the local store; fall back to plain `build` when the tool has no
+# `buildx` subcommand (e.g. podman, or docker without the buildx plugin, or a
+# tool that is not installed). Probed once -- `buildx version` just prints a
+# version, so its exit code tells us whether buildx is available.
+if "${TOOL_CMD[@]}" buildx version >/dev/null 2>&1; then
+  BUILD_CMD=(buildx build --load)
+else
+  BUILD_CMD=(build)
+fi
+
+# build <name> <dockerfile> [<base-name> <base-version>]
+build() {
+  local name="$1" df="$2" base_name="${3-}" base_ver="${4-}"
+  local image="${REGISTRY}${name}:${TAG}"
+  # BUILD_CMD is `buildx build --load` when buildx is available, else plain
+  # `build` (chosen once, above). The buildx `--load` puts the image in the
+  # local store so the next layer's FROM can find it (default builder shares
+  # the docker image store); plain `build` loads locally anyway.
+  local args=("${BUILD_CMD[@]}")
+  if [ "$NO_CACHE" = yes ]; then args+=(--no-cache); fi
+  if [ -n "$base_name" ]; then
+    args+=(--build-arg "BASE_IMAGE=${base_name}" \
+           --build-arg "BASE_IMAGE_VERSION=${base_ver}")
+    print "Building ${image} (FROM ${base_name}:${base_ver})"
+  else
+    print "Building ${image}"
+  fi
+  args+=(-t "$image" -f "$df" "$DF_DIR")
+  run "${TOOL_CMD[@]}" "${args[@]}"
+  if [ "$PUSH" = yes ]; then run "${TOOL_CMD[@]}" push "$image"; fi
+  return 0
+}
+
+print "Run tag: ${TAG}${REGISTRY:+  (registry prefix: ${REGISTRY})}"
+
+build toolbox  "$DF_DIR/toolbox.Dockerfile"
+build opencode "$DF_DIR/opencode.Dockerfile" "${REGISTRY}toolbox"  "$TAG"
+build pi       "$DF_DIR/pi.Dockerfile"       "${REGISTRY}toolbox"  "$TAG"
+build claude   "$DF_DIR/claude.Dockerfile"   "${REGISTRY}opencode" "$TAG"
+
+# blank lines to set the summary apart from the verbose build output above
+echo 
+echo
+echo "========================================================"
+print ""
+print "Done. Built:"
+print ""
+# per image: the full ref, plus repo and tag printed separately for easy copy-paste
+# (e.g. straight into a values.yaml image.repository / image.tag)
+for n in toolbox opencode pi claude; do
+  print "  ${REGISTRY}${n}:${TAG}"
+  print "    repo: ${REGISTRY}${n}"
+  print "    tag:  ${TAG}"
+  print ""
+done
+echo "========================================================"
+echo

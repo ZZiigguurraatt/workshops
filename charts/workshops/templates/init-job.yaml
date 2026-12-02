@@ -1,0 +1,253 @@
+{{- /*
+  init-job.yaml: one Job per PVC whose init.script or init.chown sets it up the first
+  time the PVC is created. The Job mounts the whole PVC and runs workshops.initWrapper
+  once -- init.script (if any), then chown -R for init.chown (if any). Two markers in the
+  PVC root (.pvc-init-started, .pvc-init-done) make it run exactly once; see the wrapper's
+  comment in _helpers.tpl and the README ("init.script and init.chown").
+
+  Two hashes keep this correct. The Job's NAME is a hash of the whole pod template (script,
+  chown, image, pull policy, run-as user and group) plus the pvc name, so any of those changing
+  makes a FRESH Job rather than an in-place edit of the immutable one (which would fail helm
+  upgrade). The MARKER it writes to .pvc-init-done is a NARROWER hash of just what the init DID
+  (script + chown): so bumping only the image or run-as user makes a new-named Job that finds the
+  marker still valid and exits as a no-op, while changing the init.script or init.chown makes the
+  new Job refuse (exit 1) and stall the rollout until an operator deletes the markers and the Job
+  -- init never silently re-runs on an already set-up volume for a functional change.
+
+  Every PVC with init settings gets a Job, even one no deployment currently mounts, so the
+  volume is set up as soon as it exists.
+*/}}
+{{- /* $d = deploymentDefaults, for the default init image */}}
+{{- $d := .Values.deploymentDefaults }}
+{{- /* $mounters = the per-PVC mounter map (workshops.pvcMounters): for each PVC the deployments that
+       mount it and their runAsUser/root-ness/nodeSelector. The init Job derives its own uid, fsGroup
+       and nodeSelector from the PVC's mounters, and an init.chown: true target from its home user. */}}
+{{- $mounters := include "workshops.pvcMounters" (dict "root" $) | fromJson }}
+
+{{- /* deploymentDefaults.image must be a map (the same rule deployment.yaml enforces); a bare
+       string would make imageRef and the pullPolicy lookup below fail with a cryptic Go-template
+       error instead of this clear one */}}
+{{- if not (kindIs "map" ($d.image | default dict)) }}
+  {{- fail "deploymentDefaults.image must be a map: write a full \"repo:tag\" as image: {repository: \"repo:tag\"}" }}
+{{- end }}
+
+{{- /* loop over pvcs; $pvc is the current entry (a plain name or a map) */}}
+{{- range $pvc := .Values.pvcs }}
+  {{- /* plain-string entries carry no settings, so they have no init; only a map can */}}
+  {{- if kindIs "map" $pvc }}
+    {{- /* $name = the pvc's name, used to build the PVC and Job names */}}
+    {{- $name := include "workshops.entryName" $pvc }}
+    {{- /* $init = the pvc's init block (script / chown / image / runAsUser / jobTTL, plus an egress
+           sub-block that network-policy.yaml reads for the init Job's egress policy); an empty map
+           when the pvc has no init */}}
+    {{- $init := $pvc.init | default dict }}
+
+    {{- /* $chown = the resolved init.chown target ("", or "UID:GID"); resolveChown also turns
+           init.chown: true into the home user's UID:UID, the same way the deployment wait-gate does */}}
+    {{- $chown := include "workshops.resolveChown" (dict "name" $name "init" $init "mounters" $mounters) }}
+    {{- /* $mi = this PVC's mounter info (empty when no deployment mounts it -- an orphan init PVC) */}}
+    {{- $mi := get $mounters $name | default dict }}
+    {{- $hasMounter := hasKey $mounters $name }}
+
+    {{- /* only a pvc with an init.script or init.chown needs an init Job */}}
+    {{- if or $init.script $chown }}
+      {{- /* markerHash: what the init DOES to the volume (script + resolved chown). The wrapper writes
+             it to .pvc-init-done and the wait-gates wait for it; it does NOT include the image or
+             run-as user, so bumping those is a no-op rather than a forced re-init. */}}
+      {{- $hash := include "workshops.createPVCInitHash" (dict "script" ($init.script | default "") "chown" $chown) }}
+
+      {{- /* image the Job runs in: the pvc's own init.image, else the deployments' default image (so the
+             init.script has the app's tools unless a lighter image is set per PVC). init.image is a map
+             {repository, tag, digest} like every image in this chart -- flatten it through imageRef (a bare
+             string is taken as-is); the default branch already flattens deploymentDefaults.image the same
+             way. Without this, the documented map form (e.g. {repository: busybox}) would stringify to
+             "map[repository:busybox]", an unpullable ref that hangs every mounting pod in Init. */}}
+      {{- $image := "" }}
+      {{- if hasKey $init "image" }}
+        {{- /* a map runs through imageRef; a bare string is taken as-is. if/else, not ternary -- ternary
+               evaluates both branches, so imageRef would run on a non-map string and error. */}}
+        {{- if kindIs "map" $init.image }}
+          {{- $image = include "workshops.imageRef" $init.image }}
+        {{- else }}
+          {{- $image = toString $init.image }}
+        {{- end }}
+      {{- end }}
+      {{- if not $image }}
+        {{- $image = include "workshops.imageRef" ($d.image | default dict) }}
+      {{- end }}
+      {{- if not $image }}
+        {{- fail (printf "pvc %q: init.script/init.chown need an image to run in -- set the pvc's init.image, or deploymentDefaults.image.repository" $name) }}
+      {{- end }}
+      {{- /* pull policy for the Job's image, from deploymentDefaults.image (if any) */}}
+      {{- $pullPolicy := (($d.image | default dict).pullPolicy | default "") }}
+
+      {{- /* The Job's root-ness and uid follow the same model as a deployment: init.chown runs a ROOT
+             Job (chown -R needs root; its script runs as root too); a script-only PVC runs a NON-ROOT,
+             restricted-compatible Job whose uid is DERIVED. $initUser is that uid (int, or "" for a
+             chown/root Job), $fsGroup the group a fresh PVC is made writable for. */}}
+      {{- $initUser := "" }}
+      {{- $fsGroup := "" }}
+      {{- if $chown }}
+        {{- /* a root (chown) init Job: the PVC must be mounted only by root pods -- a non-root mounter
+               sets fsGroup and would re-chgrp the volume, clobbering the chown (README "Home folder
+               ownership"). This also rejects a restricted (non-root) deployment that mounts it. */}}
+        {{- if and $hasMounter $mi.hasNonRoot }}
+          {{- fail (printf "pvc %q: init.chown runs a root init Job, so the PVC must be mounted only by root pods (runAsUser: 0). A non-root mounter sets fsGroup and would re-chgrp the volume, undoing the chown. Drop init.chown and let the non-root pod's fsGroup own the volume, or make every mounter root." $name) }}
+        {{- end }}
+        {{- if hasKey $init "runAsUser" }}
+          {{- fail (printf "pvc %q: init.runAsUser can't be combined with init.chown (chown -R needs root); drop one" $name) }}
+        {{- end }}
+      {{- else }}
+        {{- /* a script-only (non-root) init Job: derive its uid from the PVC's non-root mounters (the
+               group guard makes them agree). For an orphan PVC (no deployment mounts it) take an
+               explicit init.runAsUser; a PVC mounted only by root pods has no non-root uid to use. */}}
+        {{- if $hasMounter }}
+          {{- if $mi.hasNonRoot }}
+            {{- $initUser = int $mi.gid }}
+            {{- if and (hasKey $init "runAsUser") (ne (int $init.runAsUser) (int $mi.gid)) }}
+              {{- fail (printf "pvc %q: init.runAsUser %v conflicts with the mounting deployment's runAsUser %v; the init Job must leave the volume owned by the user that mounts it. Remove init.runAsUser -- it is derived from the mounting deployment." $name $init.runAsUser $mi.gid) }}
+            {{- end }}
+          {{- else }}
+            {{- fail (printf "pvc %q has an init.script (no init.chown) but is mounted only by root deployments; a script-only init Job runs non-root and has no non-root mounter to take its uid from. A root pod does its own setup, or use init.chown." $name) }}
+          {{- end }}
+        {{- else if hasKey $init "runAsUser" }}
+          {{- if or (kindIs "string" $init.runAsUser) (kindIs "bool" $init.runAsUser) }}
+            {{- fail (printf "pvc %q: init.runAsUser must be a numeric UID, not %v" $name $init.runAsUser) }}
+          {{- end }}
+          {{- if le (int $init.runAsUser) 0 }}
+            {{- fail (printf "pvc %q: init.runAsUser must be a non-root UID greater than 0, not %v (for a root init use init.chown)" $name $init.runAsUser) }}
+          {{- end }}
+          {{- $initUser = int $init.runAsUser }}
+        {{- else }}
+          {{- fail (printf "pvc %q has an init.script but no deployment mounts it (a pre-provisioned, orphan PVC), so the init Job's uid can't be derived; set init.runAsUser to the non-root uid the volume should be prepared for." $name) }}
+        {{- end }}
+        {{- /* fsGroup so the non-root init can write a freshly provisioned (root-owned) PVC */}}
+        {{- $fsGroup = $initUser }}
+      {{- end }}
+
+      {{- /* $initNodeSel = where the init Job must run: the PVC's mounters' agreed node for a
+             ReadWriteOnce / local-path PVC, else none (ReadWriteMany is node-unconstrained).
+             pvcMounters resolves it for a mounted PVC; for an orphan local-path PVC, pin to its node. */}}
+      {{- $initNodeSel := $mi.nodeSelector | default dict }}
+      {{- if and (not $initNodeSel) $pvc.localPath (($pvc.localPath | default dict).node) }}
+        {{- $initNodeSel = dict "kubernetes.io/hostname" (toString $pvc.localPath.node) }}
+      {{- end }}
+
+      {{- /* nameHash: the Job-NAME hash. Unlike markerHash it covers every pod-template input that
+             can change -- image, pull policy, run-as user, fsGroup and nodeSelector -- plus the
+             pvc name, so any template change makes a FRESH Job (never an immutable-template upgrade
+             error) and two distinct PVCs never collide. */}}
+      {{- /* the leading literal is a pod-template version: bump it whenever the pod template gains a
+             constant field, so a lingering old Job gets a FRESH name rather than an immutable-template
+             upgrade error */}}
+      {{- $nameHash := printf "podspec-v3|%v|%v|%v|%v|%v|%v|%v|%v" $name ($init.script | default "") $chown $image $pullPolicy (toString $initUser) (toString $fsGroup) (toJson $initNodeSel) | sha256sum }}
+
+      {{- /* Job name <prefix>-init-<nameHash>: keep the prefix short so the 8-char hash suffix
+             always survives the 63-char name limit (a template change => a new Job name) */}}
+      {{- $jobName := printf "%s-init-%s" (include "workshops.resourceName" (dict "root" $ "name" $name) | trunc 45 | trimSuffix "-") (trunc 8 $nameHash) }}
+      {{- /* $ctx = dict for the name/label helpers */}}
+      {{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $jobName }}
+  labels:
+  {{- /* full label set, indented 4 */}}
+  {{- include "workshops.labels" $ctx | nindent 4 }}
+spec:
+  {{- /* run the pod once; never auto-retry a failed init -- a half-finished init.script may
+         have left the PVC in a bad state, so the wrapper refuses and asks for a human */}}
+  backoffLimit: 0
+  {{- /* delete the finished Job this many seconds after it finishes; unset = keep it as a
+         record. hasKey (not with) so init.jobTTL: 0 -- "delete as soon as it finishes" -- is
+         honored instead of being dropped as a falsy value. */}}
+  {{- if hasKey $init "jobTTL" }}
+    {{- if kindIs "string" $init.jobTTL }}
+      {{- fail (printf "pvc %q: init.jobTTL must be a number of seconds, not the string %q" $name $init.jobTTL) }}
+    {{- end }}
+    {{- if lt (int $init.jobTTL) 0 }}
+      {{- fail (printf "pvc %q: init.jobTTL must be >= 0 seconds (0 = delete as soon as the Job finishes), not %v" $name $init.jobTTL) }}
+    {{- end }}
+  ttlSecondsAfterFinished: {{ $init.jobTTL | int }}
+  {{- end }}
+  template:
+    metadata:
+      {{- /* stable selector labels only (not the full set): the full labels carry the chart
+             version, which changes each upgrade, and spec.template is immutable -- a full-label
+             template would break upgrades on a lingering Job. The Job's own metadata.labels above
+             keeps the full set. */}}
+      labels:
+      {{- include "workshops.selectorLabels" $ctx | nindent 8 }}
+      {{- /* stable marker so the init-Job egress policy (network-policy.yaml) can select these pods;
+             constant, so it doesn't break the immutable pod template on upgrade */}}
+        app.kubernetes.io/component: pvc-init
+    spec:
+      {{- /* run once to completion; don't restart the pod in place on failure */}}
+      restartPolicy: Never
+      {{- /* the init script needs no Kubernetes API access */}}
+      automountServiceAccountToken: false
+      {{- /* pod security: init.chown runs the whole Job as root (chown -R needs it); a script-only Job
+             runs non-root and restricted-compatible (runAsNonRoot + seccomp + a derived uid), so it is
+             admitted in a restricted namespace and never stalls, and its fsGroup lets it write a
+             freshly provisioned PVC. The group equals the uid, matching the deployment. */}}
+      {{- if $chown }}
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+      {{- else }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $initUser | int }}
+        runAsGroup: {{ $initUser | int }}
+        fsGroup: {{ $fsGroup | int }}
+        seccompProfile:
+          type: RuntimeDefault
+      {{- end }}
+      {{- /* pin the Job to the node its PVC's mounters use: for a ReadWriteOnce / local-path
+             PVC it binds the volume on the node the pods will run on, instead of an arbitrary node that
+             then deadlocks the pinned pods; a ReadWriteMany PVC is node-unconstrained (README "Access
+             modes") */}}
+      {{- with $initNodeSel }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: init
+          image: {{ $image | quote }}
+          {{- /* same pull policy as the app container (deploymentDefaults.image.pullPolicy), so
+                 the shared default image isn't pulled under a different policy by the Job */}}
+          {{- with $pullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
+          {{- /* a script-only (non-root) Job runs restricted-compatible, so the container needs these
+                 too or restricted admission rejects it; a chown (root) Job does not */}}
+          {{- if not $chown }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          {{- end }}
+          env:
+            {{- /* HOME = the PVC root, so ~ in the init.script means the PVC */}}
+            - name: HOME
+              value: /pvc
+          workingDir: /pvc
+          command: ["sh", "-c"]
+          args:
+            - |
+          {{- /* the run-once init body from _helpers.tpl, as a readable YAML text block */}}
+          {{- include "workshops.initWrapper" (dict "name" $name "script" ($init.script | default "") "chown" $chown "hash" $hash) | nindent 14 }}
+          volumeMounts:
+            {{- /* mount the WHOLE PVC (no subPath): init and its markers live at the PVC root */}}
+            - name: pvc
+              mountPath: /pvc
+      volumes:
+        - name: pvc
+          persistentVolumeClaim:
+            {{- /* <release>-<pvc>, the name pvc.yaml gives this PVC */}}
+            claimName: {{ include "workshops.resourceName" $ctx }}
+    {{- end }}
+  {{- end }}
+{{- end }}
