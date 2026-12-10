@@ -53,7 +53,7 @@
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  {{- /* <namespace>-<release>-<pvc>; pvc.yaml uses the same name as volumeName */}}
+  {{- /* <namespace>--<release>--<pvc>; pvc.yaml uses the same name as volumeName */}}
   name: {{ include "workshops.pvName" $ctx }}
   labels:
       {{- /* full label set, indented 4 */}}

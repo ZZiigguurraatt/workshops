@@ -57,7 +57,7 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  {{- /* <release>-<name>; deployment.yaml builds claimName the same way */}}
+  {{- /* <release>--<name>; deployment.yaml builds claimName the same way */}}
   name: {{ include "workshops.resourceName" $ctx }}
   labels:
   {{- /* full label set, indented 4 */}}

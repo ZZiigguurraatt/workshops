@@ -50,12 +50,12 @@
 {{- range $dep := .Values.deployments }}
   {{- $depName := include "workshops.entryName" $dep }}
   {{- /* reserve the "-pvc-init" suffix on deployment names: a deployment named <pvc>-pvc-init would
-         render the egress policy <release>-<pvc>-pvc-init-egress, byte-identical to the init-Job
+         render the egress policy <release>--<pvc>-pvc-init-egress, byte-identical to the init-Job
          egress policy of a PVC named <pvc> -- two CiliumNetworkPolicy objects with the same
          metadata.name (helm install fails; a raw apply silently overwrites one). No real workload is
          named this, so forbid it and the two policy-name spaces can't overlap. */}}
   {{- if hasSuffix "-pvc-init" $depName }}
-    {{- fail (printf "deployment %q: a deployment name must not end in \"-pvc-init\" -- that suffix is reserved for per-PVC init-Job egress policies (<release>-<pvc>-pvc-init-egress), which it would collide with; rename the deployment" $depName) }}
+    {{- fail (printf "deployment %q: a deployment name must not end in \"-pvc-init\" -- that suffix is reserved for per-PVC init-Job egress policies (<release>--<pvc>-pvc-init-egress), which it would collide with; rename the deployment" $depName) }}
   {{- end }}
   {{- $deployNames = append $deployNames $depName }}
 {{- end }}
@@ -147,7 +147,7 @@ spec:
   {{- end }}
   {{- $eg := (include "workshops.betterMerge2" (list ($d.egress | default dict) ($cfg.egress | default dict))) | fromYaml }}
   {{- $ctx := dict "root" $ "name" $name }}
-  {{- /* <release>-<name>-egress, selecting this deployment's pods; floor + allows via egressRules */}}
+  {{- /* <release>--<name>-egress, selecting this deployment's pods; floor + allows via egressRules */}}
   {{- include "workshops.egressPolicy" (dict "root" $ "ctx" $ctx "policyName" (printf "%s-egress" (include "workshops.resourceName" $ctx)) "nameWhat" "egress policy" "egressWhat" (printf "deployment %q" $name) "egress" $eg "deployNames" $deployNames "dnsNs" $dnsNs "dnsLabels" $dnsLabels "apiserverPort" $apiserverPort) }}
 {{- end }}
 
@@ -187,7 +187,7 @@ spec:
       {{- $eg := (include "workshops.betterMerge2" (list ($d.egress | default dict) $pvcDefEg)) | fromYaml }}
       {{- $eg = (include "workshops.betterMerge2" (list $eg ($init.egress | default dict))) | fromYaml }}
       {{- $ctx := dict "root" $ "name" $name }}
-      {{- /* <release>-<pvc>-pvc-init-egress, selecting just this PVC's init-Job pods (its name labels +
+      {{- /* <release>--<pvc>-pvc-init-egress, selecting just this PVC's init-Job pods (its name labels +
              the pvc-init component marker, so a deployment sharing the pvc's name is not caught) */}}
       {{- include "workshops.egressPolicy" (dict "root" $ "ctx" $ctx "policyName" (printf "%s-pvc-init-egress" (include "workshops.resourceName" $ctx)) "nameWhat" "init-Job egress policy" "egressWhat" (printf "pvc %q init" $name) "egress" $eg "component" "pvc-init" "deployNames" $deployNames "dnsNs" $dnsNs "dnsLabels" $dnsLabels "apiserverPort" $apiserverPort) }}
     {{- end }}

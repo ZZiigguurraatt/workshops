@@ -17,10 +17,13 @@
   {{- .name -}}
 {{- end -}}
 
-{{- /* Resource name: <release>-<item>. Call with (dict "root" $ "name" $name) */}}
+{{- /* nameSep: the separator between a release (or namespace) and a resource's own name -- a double dash, so you can see where the release name ends. The single place the resource-name join is defined; resourceName, namespacedName and the serviceDefaults.name fallback all use it. */}}
+{{- define "workshops.nameSep" -}}--{{- end -}}
+
+{{- /* Resource name: <release>--<item>. Call with (dict "root" $ "name" $name) */}}
 {{- define "workshops.resourceName" -}}
-  {{- /* join release name and item name with "-"; boundedName fails (not truncates) if it exceeds the 63-char k8s name limit, so two long names can't collide onto one object */ -}}
-  {{- include "workshops.boundedName" (dict "name" (printf "%s-%s" .root.Release.Name .name) "max" 63 "what" "resource") -}}
+  {{- /* join release name and item name with "--" (a double dash marks where the release name ends, so neither name is ambiguous); boundedName fails (not truncates) if it exceeds the 63-char k8s name limit, so two long names can't collide onto one object */ -}}
+  {{- include "workshops.boundedName" (dict "name" (printf "%s%s%s" .root.Release.Name (include "workshops.nameSep" .) .name) "max" 63 "what" "resource") -}}
 {{- end -}}
 
 {{- /* Selector labels: the labels a Service/Deployment uses to find its pods. Must never change after install. */}}
@@ -140,10 +143,16 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service }}
   {{- end -}}
 {{- end -}}
 
+{{- /* namespacedName: <namespace>--<release>--<item>, bounded to .max (boundedName FAILs if over). For cluster-scoped or namespace-disambiguated names (the PV, the pod hostname) -- same join, only the cap differs. Call with (dict "root" $ "name" $name "max" <int> "what" <label>). */}}
+{{- define "workshops.namespacedName" -}}
+  {{- $sep := include "workshops.nameSep" . -}}
+  {{- include "workshops.boundedName" (dict "name" (printf "%s%s%s%s%s" .root.Release.Namespace $sep .root.Release.Name $sep .name) "max" .max "what" .what) -}}
+{{- end -}}
+
 {{- /* PV name: PVs are cluster-scoped (not per-namespace), so include the namespace to avoid clashes. Call with (dict "root" $ "name" $name) */}}
 {{- define "workshops.pvName" -}}
-  {{- /* <namespace>-<release>-<pvc>, cut to 253 chars (PV name limit), drop a trailing "-" */ -}}
-  {{- include "workshops.boundedName" (dict "name" (printf "%s-%s-%s" .root.Release.Namespace .root.Release.Name .name) "max" 253 "what" "PersistentVolume") -}}
+  {{- /* <namespace>--<release>--<pvc>, max 253 (PV name limit) */ -}}
+  {{- include "workshops.namespacedName" (dict "root" .root "name" .name "max" 253 "what" "PersistentVolume") -}}
 {{- end -}}
 
 {{- /* createPVCInitHash: the MARKER hash -- a hash of what the init actually does to the volume
@@ -665,6 +674,12 @@ echo "{{ .name }}: initialized"
     {{- $port = ternary 2222 22 (not $id.root) -}}
   {{- end -}}
   {{- $_ := set $s "port" (int $port) -}}
+  {{- /* hostKeySecretName = the Secret sshd mounts for its host key. hostKeySecret is a FULL name used as-is (point at any Secret, incl. a shared/external one) and wins when set; otherwise shortHostKeySecret is a SHORT name prefixed with the release via resourceName (<release>--<short>), defaulting to host-key -- so a chart-created "host-key" Secret is used with no extra config, and it's release-portable. */ -}}
+  {{- $hks := $s.hostKeySecret -}}
+  {{- if not $hks -}}
+    {{- $hks = include "workshops.resourceName" (dict "root" .root "name" ($s.shortHostKeySecret | default "host-key")) -}}
+  {{- end -}}
+  {{- $_ := set $s "hostKeySecretName" $hks -}}
 
   {{- /* a non-root sshd can't bind a privileged port (<1024); an explicit low port renders fine
          but sshd fails to bind at pod start. Reject it with a clear message. The non-root default
@@ -672,8 +687,8 @@ echo "{{ .name }}: initialized"
   {{- if and (not $id.root) (lt (int $port) 1024) -}}
     {{- fail (printf "deployment %q: sshd.port %v is privileged (<1024) but the pod is non-root (runAsUser %v); a non-root sshd can't bind it -- use a port >= 1024 (e.g. 2222), or run the pod as root (runAsUser: 0)" $name $port $id.runAsUser) -}}
   {{- end -}}
-  {{- /* cmName = the generated ConfigMap's name: <release>-<deployment>-sshd */ -}}
-  {{- $_ := set $s "cmName" (include "workshops.boundedName" (dict "name" (printf "%s-%s-sshd" .root.Release.Name .name) "max" 63 "what" "sshd ConfigMap")) -}}
+  {{- /* cmName = the generated ConfigMap's name: <release>--<deployment>-sshd. Built via resourceName so it shares the release--name separator and the collision check in sshd.yaml (which compares resourceName output to this) still matches */ -}}
+  {{- $_ := set $s "cmName" (include "workshops.resourceName" (dict "root" .root "name" (printf "%s-sshd" .name))) -}}
   {{- toJson $s -}}
 {{- end -}}
 
@@ -863,7 +878,7 @@ echo "{{ .name }}: initialized"
       {{- $ports = append $ports (dict "name" $p.name "port" (int $p.port) "containerPort" (int ($p.containerPort | default $p.port)) "protocol" $proto) -}}
     {{- end -}}
     {{- /* fullName = serviceName or serviceDefaults.name, with {release}, {deployment}, {service} and {namespace} filled in, cut to 63 characters */ -}}
-    {{- $full := $e.serviceName | default $s.name | default "{release}-{deployment}-{service}" -}}
+    {{- $full := $e.serviceName | default $s.name | default (printf "{release}%s{deployment}-{service}" (include "workshops.nameSep" $root)) -}}
     {{- $full = include "workshops.boundedName" (dict "name" ($full | replace "{release}" $root.Release.Name | replace "{deployment}" $name | replace "{service}" $e.name | replace "{namespace}" $root.Release.Namespace) "max" 63 "what" "Service") -}}
     {{- /* externalIPs: the entry's if it has the key (so [] means none), else serviceDefaults' */ -}}
     {{- $ext := $s.externalIPs | default list -}}
@@ -1315,7 +1330,7 @@ exec /usr/sbin/sshd -D -e
   rules), shared by the per-deployment and per-PVC-init egress policies (network-policy.yaml). Input dict:
     root        -- $
     ctx         -- dict {root, name} for the name/label helpers
-    policyName  -- the metadata.name to length-check (e.g. <release>-<name>-egress)
+    policyName  -- the metadata.name to length-check (e.g. <release>--<name>-egress)
     nameWhat    -- label for the boundedName length error (e.g. "egress policy")
     egressWhat  -- label for egressRules validation errors (e.g. `deployment "foo"`)
     egress      -- the resolved egress block {dns, internet, kube-apiserver, currentRelease, currentNamespace, cluster, services}

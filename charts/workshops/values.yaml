@@ -47,11 +47,15 @@
 #                  key here; then root logs in with a key, never a password. Keys
 #                  here on a non-root pod stop the install (a non-root sshd can't
 #                  log in root); with [] root login is refused.
-#     hostKeySecret: name of the Secret holding ssh_host_ed25519_key (required)
+#     hostKeySecret: full name of the Secret holding ssh_host_ed25519_key, used
+#                  as-is; overrides shortHostKeySecret
+#     shortHostKeySecret: short name for that Secret, prefixed with the release
+#                  (<release>--<short>); default host-key. Set neither and the
+#                  host key resolves to <release>--host-key
 #     port:        the port sshd listens on inside the pod (null = 2222 on a
 #                  non-root pod, 22 on a root pod)
 #     service:     sshd's own Service (separate from the services list):
-#                  name (default ssh, so <release>-<deployment>-ssh), port
+#                  name (default ssh, so <release>--<deployment>-ssh), port
 #                  (default 22), portName (default ssh), and optionally type,
 #                  externalIPs and serviceName, as in a services entry.
 #                  Each field set here replaces deploymentDefaults.sshd.service's.
@@ -155,7 +159,7 @@
 #                  and optionally defaultMode: permissions for all its files
 #                  (default: configMapDefaults/secretDefaults.defaultMode),
 #                  and existing: true for one made outside this chart (e.g.
-#                  with kubectl): used by its exact name, not <release>-<name>,
+#                  with kubectl): used by its exact name, not <release>--<name>,
 #                  and the chart can't check its files or restart pods when it
 #                  changes.
 #                  Files are read-only. Pods restart automatically when the
@@ -165,7 +169,7 @@
 #                  README "Services and ports".  deploymentDefaults.services
 #                  Each entry is one Service:
 #                    name:        required: lowercase letters, digits, '-';
-#                                 the Service is <release>-<deployment>-<name>
+#                                 the Service is <release>--<deployment>-<name>
 #                    ports:       required, one or more:
 #                      - name:          required: up to 15 lowercase letters,
 #                                       digits, '-', with at least one letter
@@ -187,7 +191,7 @@ deployments: []
 #   - name: api
 #     sshd: {enabled: false}   # not an SSH box: no sshd
 #     services:
-#       - name: web            # Service <release>-api-web
+#       - name: web            # Service <release>--api-web
 #         type: LoadBalancer
 #         externalIPs:         # replaces serviceDefaults.externalIPs here
 #           - 192.168.1.50
@@ -247,7 +251,7 @@ deployments: []
 #           authorizedKeys:
 #             - ssh-ed25519 AAAA...replace-with-your-public-key... you@laptop
 #           homePVC: username-home    # mounted at /home/username (see pvcs)
-#       hostKeySecret: new-yankee-workshop-host-keys   # made with kubectl: README "Host key"
+#       # host key: defaults to <release>--host-key, no setting needed. README "Host key"
 #     # Its username-home PVC's init.script runs as username (uid 1000, derived),
 #     # and the fsGroup the chart sets makes the home writable -- no init.chown, so
 #     # this stays restricted (the default). README "Home folder ownership".
@@ -276,7 +280,7 @@ deployments: []
 #       rootAuthorizedKeys:      # lets these keys log in as root (needs runAsUser: 0);
 #                                # leave out for no root login
 #         - ssh-ed25519 AAAA...replace-with-your-public-key... you@laptop
-#       hostKeySecret: new-yankee-workshop-host-keys
+#       # host key: defaults to <release>--host-key, no setting needed. README "Host key"
 #
 #   # Debugging this pod as root: README "Debugging as root"
 
@@ -411,7 +415,7 @@ pvcs: []
 
 # =============================================================================
 # configMaps
-# One ConfigMap is created for each entry, named <release>-<name>.
+# One ConfigMap is created for each entry, named <release>--<name>.
 # Mount them in a deployment with its `configMaps` list (see deployments).
 #
 #   name:          required
@@ -432,7 +436,7 @@ configMaps: []
 
 # =============================================================================
 # secrets
-# One Secret is created for each entry, named <release>-<name>.
+# One Secret is created for each entry, named <release>--<name>.
 # Mount them in a deployment with its `secrets` list (see deployments).
 # Keep real secrets out of this file: README "ConfigMaps and Secrets".
 #
@@ -444,10 +448,10 @@ configMaps: []
 # =============================================================================
 secrets: []
 # secrets:
-#   # sshd's host key, made by this chart: then set
-#   # sshd.hostKeySecret: <release>-host-keys. Or make the Secret with kubectl
-#   # instead of this entry: README "Host key"
-#   - name: host-keys
+#   # sshd's host key, made by this chart as <release>--host-key -- the default,
+#   # so no sshd.hostKeySecret needed. Or make the Secret with kubectl instead
+#   # of this entry: README "Host key"
+#   - name: host-key
 #     stringData:
 #       # paste the key file, every line indented the same: README "Host key"
 #       ssh_host_ed25519_key: |
@@ -639,13 +643,20 @@ deploymentDefaults:
     #   - at least one key is listed here; with [] root login is refused
     # Root then logs in with one of these keys only, never with a password. Like
     # any user, you connect to the deployment's sshd Service,
-    # <release>-<deployment>-ssh, on port 22 (see sshd.service below; e.g.
+    # <release>--<deployment>-ssh, on port 22 (see sshd.service below; e.g.
     # kubectl port-forward svc/<that name> 2222:22, then ssh -p 2222 root@localhost).
 
     rootAuthorizedKeys: []
-    hostKeySecret: ""  # name of the Secret holding ssh_host_ed25519_key; required
+    # The Secret holding ssh_host_ed25519_key, named one of two ways:
+    #   hostKeySecret      full Secret name, used as-is (e.g. a shared/external
+    #                      Secret); wins over shortHostKeySecret when set
+    #   shortHostKeySecret short name, prefixed with the release
+    #                      (<release>--<short>); default host-key
+    # Set neither and the host key resolves to <release>--host-key.
+    hostKeySecret: ""              # full name, as-is; overrides shortHostKeySecret
+    shortHostKeySecret: host-key   # short name -> <release>--<short>, e.g. <release>--host-key
     port: null         # sshd's port inside the pod; null = 2222 (non-root pod) or 22 (root pod)
-    service:           # sshd's own Service: <release>-<deployment>-<name>
+    service:           # sshd's own Service: <release>--<deployment>-<name>
       name: ssh
       port: 22         # what clients connect to
       portName: ssh
@@ -654,7 +665,8 @@ deploymentDefaults:
 
 # Applied to every Service (sshd's too) unless its entry overrides it
 serviceDefaults:
-  name: "{release}-{deployment}-{service}"   # {release}, {deployment}, {service}, {namespace} are filled in
+  # name: defaults to the pattern {release}--{deployment}-{service} ({release}, {deployment},
+  #       {service}, {namespace} are filled in). Set it here to override the pattern.
   type: ClusterIP
   protocol: TCP      # for ports that don't set their own
   externalIPs: []    # IPs every Service also accepts traffic on, unless the entry overrides

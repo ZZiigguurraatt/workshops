@@ -117,10 +117,7 @@
   {{- /* sshd on: check its settings (the users were checked in workshops.sshd), then mount the users' home folder volumes */}}
   {{- if $sshd.enabled }}
 
-    {{- /* sshd needs its host key: the name of the Secret holding ssh_host_ed25519_key */}}
-    {{- if not $sshd.hostKeySecret }}
-      {{- fail (printf "deployment %q: sshd needs sshd.hostKeySecret, the name of the Secret holding ssh_host_ed25519_key (README \"Host key\"), or sshd.enabled: false" $name) }}
-    {{- end }}
+    {{- /* sshd's host key Secret is resolved in the sshd helper as hostKeySecretName: hostKeySecret (a full name, as-is) if set, else resourceName(shortHostKeySecret) -- <release>--<short>, default <release>--host-key. Always resolves to a name, so there's no required-field check here. */}}
 
     {{- /* each user with a home folder volume: mount it at their home, unless the deployment already mounts that PVC or something at that path */}}
     {{- range $u := $sshd.users }}
@@ -344,7 +341,7 @@
           {{- fail (printf "deployment %q, %s %q: item %q mode 0 is mode 0000 (file unreadable); use e.g. 0400 or 0644" $name $kind $refName (toString $it.key)) }}
         {{- end }}
       {{- end }}
-      {{- /* $objName = its real name: exactly as written for an existing one, else <release>-<name> */}}
+      {{- /* $objName = its real name: exactly as written for an existing one, else <release>--<name> */}}
       {{- $objName := $refName }}
 
       {{- /* made by this chart: add the release prefix, the same way configmap.yaml / secret.yaml name it */}}
@@ -426,7 +423,7 @@
 
     {{- /* path free: mount the host key from its Secret */}}
     {{- if not (has $hostKeyPath $usedPaths) }}
-      {{- $fileVols = append $fileVols (dict "kind" "secret" "volName" "sshd-host-key" "objName" $sshd.hostKeySecret "mountPath" "" "items" (list (dict "key" "ssh_host_ed25519_key" "mountPath" $hostKeyPath "mode" (ternary 384 416 $sshd.root))) "defaultMode" 420 "content" (dict "existingSecret" $sshd.hostKeySecret)) }}
+      {{- $fileVols = append $fileVols (dict "kind" "secret" "volName" "sshd-host-key" "objName" $sshd.hostKeySecretName "mountPath" "" "items" (list (dict "key" "ssh_host_ed25519_key" "mountPath" $hostKeyPath "mode" (ternary 384 416 $sshd.root))) "defaultMode" 420 "content" (dict "existingSecret" $sshd.hostKeySecretName)) }}
     {{- end }}
   {{- end }}
   {{- /* $filesChecksum = a fingerprint of all mounted configMap/secret contents; it changes when they do, which restarts the pods so they see the new files */}}
@@ -531,7 +528,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  {{- /* <release>-<name>, e.g. myrel-api */}}
+  {{- /* <release>--<name>, e.g. myrel--api */}}
   name: {{ include "workshops.resourceName" $ctx }}
   labels:
   {{- /* insert the full label set on new lines, indented 4 spaces */}}
@@ -557,14 +554,14 @@ spec:
   {{- /* don't mount the default ServiceAccount token unless asked (see automountServiceAccountToken
          above): the workspace containers don't talk to the Kubernetes API. */}}
       automountServiceAccountToken: {{ $automountSA }}
-  {{- /* hostname: show the release-prefixed name (<release>-<deployment>) in the shell prompt
-         (user@<release>-<deployment>) instead of the generated pod name, so you can tell which
-         release/workshop you're on. Single-replica only: with replicas > 1 the shared pod template
-         would give every pod the same hostname, so leave it unset and let Kubernetes use the
-         per-pod name. resourceName (the same name as the Deployment object) bounds it to a valid
-         <= 63-char DNS label; quote it so an all-digit name isn't read as a number. */}}
+  {{- /* hostname: show <namespace>--<release>--<deployment> in the shell prompt
+         (user@<namespace>--<release>--<deployment>) instead of the generated pod name, so you can
+         tell which namespace, release and workshop you're on. Single-replica only: with replicas > 1
+         the shared pod template would give every pod the same hostname, so leave it unset and let
+         Kubernetes use the per-pod name. boundedName keeps it a valid <= 63-char DNS label; quote it
+         so an all-digit name isn't read as a number. */}}
   {{- if le (int $replicas) 1 }}
-      hostname: {{ include "workshops.resourceName" $ctx | quote }}
+      hostname: {{ include "workshops.namespacedName" (dict "root" $ctx.root "name" $ctx.name "max" 63 "what" "hostname") | quote }}
   {{- end }}
   {{- /* only if anything was collected above (user/group settings, plus runAsNonRoot and seccompProfile with restricted): write it as the pod securityContext */}}
   {{- with $podSec }}
@@ -750,7 +747,7 @@ spec:
         {{- /* volume name, matching the volumeMounts entry above */}}
         - name: {{ $m.name }}
           persistentVolumeClaim:
-            {{- /* the PVC's real name: <release>-<pvc>, built the same way pvc.yaml names it */}}
+            {{- /* the PVC's real name: <release>--<pvc>, built the same way pvc.yaml names it */}}
             claimName: {{ include "workshops.resourceName" (dict "root" $ "name" $m.name) }}
     {{- end }}
 
@@ -761,13 +758,13 @@ spec:
       {{- /* a configMap volume ... */}}
       {{- if eq $fv.kind "configMap" }}
           configMap:
-            {{- /* its real name: <release>-<name> */}}
+            {{- /* its real name: <release>--<name> */}}
             name: {{ $fv.objName }}
 
       {{- /* ... or a secret volume */}}
       {{- else }}
           secret:
-            {{- /* its real name: <release>-<name> */}}
+            {{- /* its real name: <release>--<name> */}}
             secretName: {{ $fv.objName }}
       {{- end }}
             {{- /* permissions for the files, e.g. 0644 (Kubernetes shows it as the decimal 420) */}}

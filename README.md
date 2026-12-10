@@ -133,22 +133,22 @@ deploymentDefaults:
   nodeSelector: {kubernetes.io/hostname: node-1}
 
   # sshd set once here makes every deployment an SSH box: same login, same host
-  # key, each its own Service <release>-<name>-ssh. README "sshd".
+  # key, each its own Service <release>--<name>-ssh. README "sshd".
   sshd:
     users:                       # non-root sshd: exactly one user, on port 2222
       - name: username           # logs in as uid 1000 (deploymentDefaults.runAsUser)
         authorizedKeys:
           - ssh-ed25519 AAAA...your-public-key... you@laptop
-    hostKeySecret: new-yankee-workshop-host-keys   # backed by the host-keys Secret below
+    # host key: nothing to set -- it defaults to <release>--host-key, the host-key Secret below
 
-# the sshd host key that backs `hostKeySecret` above. Generate it with:
+# the sshd host key (<release>--host-key, the default). Generate it with:
 #   ssh-keygen -t ed25519 -N '' -f ssh_host_ed25519_key
 # then paste the PRIVATE key below, every line indented the same. The chart
-# makes Secret <release>-host-keys, so the entry name is `host-keys`. Shown
+# makes Secret <release>--host-key, so the entry name is `host-key`. Shown
 # inline for completeness; in practice keep this block in a separate,
 # uncommitted file (-f secrets.yaml) -- it's a private key. README "Host key".
 secrets:
-  - name: host-keys
+  - name: host-key
     stringData:
       ssh_host_ed25519_key: |
         -----BEGIN OPENSSH PRIVATE KEY-----
@@ -189,7 +189,7 @@ deployments:
 ```
 
 You `ssh`/`xssh` into any of them — each sshd gets its own Service,
-`<release>-<name>-ssh`, and every login lands in the shared home at
+`<release>--<name>-ssh`, and every login lands in the shared home at
 `/home/username`. On `toolbox` only, the `private` PVC is overlaid at
 `~/.private`, so your keys sit there for a signed commit or push; the agents
 mount just `shared`, so for them `~/.private` holds no credentials. `shared` is
@@ -400,22 +400,22 @@ own (see [sshd](#sshd)):
 deployments:
   - name: web
     services:
-      - name: public                    # Service new-yankee-workshop-web-public
+      - name: public                    # Service new-yankee-workshop--web-public
         type: LoadBalancer
         ports:
           - {name: http,  port: 80,  containerPort: 8080}
           - {name: https, port: 443, containerPort: 8443}
-      - name: internal                  # Service new-yankee-workshop-web-internal
+      - name: internal                  # Service new-yankee-workshop--web-internal
         ports:
           - {name: metrics, port: 9100}
 ```
 
-With sshd on (the default), `web` also gets `new-yankee-workshop-web-ssh`, so three
+With sshd on (the default), `web` also gets `new-yankee-workshop--web-ssh`, so three
 Services in total.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `name` | required | the Service's short name; the Service is called `<release>-<deployment>-<name>` |
+| `name` | required | the Service's short name; the Service is called `<release>--<deployment>-<name>` |
 | `ports` | required | one or more ports, below |
 | `type` | `serviceDefaults.type` (`ClusterIP`) | `ClusterIP` (inside the cluster), `NodePort` or `LoadBalancer` |
 | `externalIPs` | `serviceDefaults.externalIPs` | extra node IPs it accepts traffic on; `[]` means none |
@@ -734,15 +734,15 @@ deletes it:
 
 Reinstalling with the **same release name and namespace** takes the kept PVCs
 back into the release, data and all. A different release name gives different
-PVC names (`<release>-<name>`), so the old ones would just sit unused.
+PVC names (`<release>--<name>`), so the old ones would just sit unused.
 
 To delete a PVC on purpose, do it yourself after removing it from your values
 or uninstalling:
 
 ```sh
-kubectl -n <namespace> delete pvc <release>-<name>
+kubectl -n <namespace> delete pvc <release>--<name>
 # local-path PVCs: also delete their PV
-kubectl delete pv <namespace>-<release>-<name>
+kubectl delete pv <namespace>--<release>--<name>
 ```
 
 Whether the data survives that depends on the volume's reclaim policy; see
@@ -881,9 +881,9 @@ for the exact policy.
 
 1. Set `protect: false` on the PVC in your values and run `helm upgrade`. The
    chart removes the `workshops/protect` label.
-2. Delete it: `kubectl -n <namespace> delete pvc <release>-<name>`.
+2. Delete it: `kubectl -n <namespace> delete pvc <release>--<name>`.
 
-`kubectl label pvc <release>-<name> workshops/protect-` (note the trailing `-`)
+`kubectl label pvc <release>--<name> workshops/protect-` (note the trailing `-`)
 removes the `workshops/protect` label right away, but the next `helm upgrade`
 puts it back, so delete the PVC before upgrading again.
 
@@ -956,7 +956,7 @@ kubectl patch pv <pv-name> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"
 ```
 
 Find the PV of a PVC with
-`kubectl -n <namespace> get pvc <release>-<name> -o jsonpath='{.spec.volumeName}'`.
+`kubectl -n <namespace> get pvc <release>--<name> -o jsonpath='{.spec.volumeName}'`.
 
 ### Local-path volumes
 
@@ -1036,7 +1036,7 @@ pvcs:
 its `runAsUser` — owns the volume, and the `init.script` Job runs as that user.)
 
 **How it runs.** For each PVC with an `init.script` or `init.chown`, the chart
-creates a Job named `<release>-<pvc>-init-<hash>` that mounts the whole PVC and
+creates a Job named `<release>--<pvc>-init-<hash>` that mounts the whole PVC and
 does the setup once. Every deployment that mounts the PVC also gets a tiny
 **wait-gate** init container (`wait-init-<pvc>`) that does nothing but block
 until `.pvc-init-done` records the current init settings, so the app never
@@ -1147,7 +1147,7 @@ home is chowned per-user with `init.chown`. Whether a storage driver honours
 ## ConfigMaps and Secrets
 
 The chart creates them from the `configMaps` and `secrets` lists, named
-`<release>-<name>`. A deployment mounts them with its own `configMaps` and
+`<release>--<name>`. A deployment mounts them with its own `configMaps` and
 `secrets` lists, in one of two ways:
 
 ```yaml
@@ -1169,7 +1169,7 @@ configMaps:
   `kubectl`). It's used by its exact name, and because the chart never sees its
   contents it isn't in that checksum — so the chart can't check its files or
   restart pods when it changes; restart them yourself with
-  `kubectl -n <namespace> rollout restart deployment/<release>-<name>`.
+  `kubectl -n <namespace> rollout restart deployment/<release>--<name>`.
 
 **Keep secrets out of `values.yaml`.** Put your `secrets:` list in a separate
 file that isn't committed, and pass it with an extra `-f secrets.yaml`.
@@ -1190,7 +1190,7 @@ deploymentDefaults:
         authorizedKeys:
           - ssh-ed25519 AAAA... you@laptop
         homePVC: username-home              # optional: a PVC mounted at /home/username
-    hostKeySecret: new-yankee-workshop-host-keys     # see "Host key" below
+    # host key defaults to <release>--host-key -- no setting needed. See "Host key" below
 
 deployments:
   - test                                    # runs as uid 1000 (deploymentDefaults.runAsUser)
@@ -1224,7 +1224,8 @@ replaces individual fields:
 | `enabled` | `true` | run sshd. `false`: see [Without sshd](#without-sshd) |
 | `users` | one user, `username` | the login users; see below. Exactly one on a non-root pod |
 | `rootAuthorizedKeys` | `[]` | root's public keys; only on a root pod (`runAsUser: 0`); on a non-root pod, keys here stop the install. None means no root login |
-| `hostKeySecret` | `""` (required) | the name of the Secret holding `ssh_host_ed25519_key` |
+| `hostKeySecret` | `""` | full name of the Secret holding `ssh_host_ed25519_key`, used as-is; overrides `shortHostKeySecret` when set |
+| `shortHostKeySecret` | `host-key` | short name for that Secret, prefixed with the release (`<release>--<short>`). With neither field set the host key resolves to `<release>--host-key` |
 | `port` | `2222` non-root pod, `22` root pod | the port sshd listens on inside the pod |
 | `service` | `{name: ssh, port: 22, portName: ssh}` | sshd's own Service; also takes `type`, `externalIPs` and `serviceName`, as in a [services](#services-and-ports) entry. Its fields are replaced one by one, so `service: {type: LoadBalancer}` keeps the name and port |
 | `extraConfig` | `""` | extra sshd config lines; see [sshd config](#sshd-config) |
@@ -1262,7 +1263,7 @@ gets exactly its own list, and the same goes for `authorizedKeys` and
 `rootAuthorizedKeys`.
 
 **sshd's Service.** sshd gets a Service of its own,
-`<release>-<deployment>-ssh`, separate from the deployment's `services` list,
+`<release>--<deployment>-ssh`, separate from the deployment's `services` list,
 so it can have its own type (say `LoadBalancer`) while the others stay inside
 the cluster. Clients connect to its port 22 (`sshd.service.port`), whichever
 port sshd uses inside the pod:
@@ -1318,7 +1319,7 @@ In root mode both `username` and root log in.
 ### What's generated
 
 For each deployment with sshd enabled, the chart creates a ConfigMap,
-`<release>-<deployment>-sshd`, and mounts its files:
+`<release>--<deployment>-sshd`, and mounts its files:
 
 | File | Mounted at | Contents |
 |---|---|---|
@@ -1331,7 +1332,7 @@ For each deployment with sshd enabled, the chart creates a ConfigMap,
 
 **Table 16 — The files sshd generates, where they mount, and their contents.**
 
-Plus the host key, from `hostKeySecret`, at
+Plus the host key, from the host-key Secret (see [Host key](#host-key)), at
 `/etc/ssh/host_keys/ssh_host_ed25519_key`, and each user's `homePVC`, if set,
 at their `home`. The generated `/etc/passwd` and `/etc/group` replace the
 image's, so accounts the image defines beyond these aren't there; mount your
@@ -1343,10 +1344,19 @@ pods with the new files.
 ### Host key
 
 sshd's host key must stay the same across restarts, or clients warn that the
-host key changed. So it's kept in a Secret, in one of two ways.
+host key changed. So it's kept in a Secret, named one of two ways:
 
-`sshd.hostKeySecret` names the Secret; the chart mounts its
-`ssh_host_ed25519_key` entry.
+- `sshd.shortHostKeySecret` is a **short** name the chart prefixes with the
+  release, `<release>--<short>`. It defaults to `host-key`, so with nothing set
+  the host key resolves to `<release>--host-key`.
+- `sshd.hostKeySecret` is a **full** Secret name used as-is — point it at any
+  Secret, including a shared or external one. When set, it wins over
+  `shortHostKeySecret`.
+
+Either way the chart mounts the Secret's `ssh_host_ed25519_key` entry. The
+zero-config default, `<release>--host-key`, is exactly the name the chart gives
+a `host-key` entry in your `secrets` list (Option 1), so that case needs no sshd
+settings at all.
 
 **Option 1: in your secrets file.** Make a key:
 
@@ -1358,7 +1368,7 @@ and paste the private key into your secrets file:
 
 ```yaml
 secrets:
-  - name: host-keys
+  - name: host-key
     stringData:
       ssh_host_ed25519_key: |
         -----BEGIN OPENSSH PRIVATE KEY-----
@@ -1379,8 +1389,9 @@ sed 's/^/        /' ssh_host_ed25519_key
 Don't put comment lines between `ssh_host_ed25519_key: |` and the key: inside
 the `|` block they'd become part of the key.
 
-The chart names this Secret `<release>-host-keys`, so set
-`sshd.hostKeySecret: <release>-host-keys`, e.g. `new-yankee-workshop-host-keys`.
+The chart names this Secret `<release>--host-key`, which is exactly what the
+default `shortHostKeySecret: host-key` resolves to, so you need **no**
+`hostKeySecret` pointer — leave both fields unset and sshd finds it.
 
 Your "secrets file" here is a **separate values file you don't commit** — it
 holds a private key. Keep it out of `values.yaml` and pass it with an extra
@@ -1392,16 +1403,18 @@ file you keep:
 
 ```sh
 d=$(mktemp -d) && ssh-keygen -q -t ed25519 -N '' -C '' -f "$d/key" &&
-kubectl -n <namespace> create secret generic new-yankee-workshop-host-keys \
+kubectl -n <namespace> create secret generic new-yankee-workshop--host-key \
   --from-file=ssh_host_ed25519_key="$d/key"; rm -rf "$d"
 ```
 
-and the sshd settings refer to it by its exact name:
+The example names the Secret `new-yankee-workshop--host-key` — the
+`<release>--host-key` default — so sshd finds it with no settings at all. To use
+any other name, point `hostKeySecret` at that full name:
 
 ```yaml
 deploymentDefaults:
   sshd:
-    hostKeySecret: new-yankee-workshop-host-keys
+    hostKeySecret: my-host-key-secret   # full name, used as-is
 ```
 
 *Why the temporary folder:* it's hard to do without one. `ssh-keygen` only
@@ -1416,13 +1429,14 @@ Things to get right with Option 2:
    installed into; pods can only mount Secrets from their own namespace.
 2. **Create it before installing.** Until it exists, the pod waits in
    `ContainerCreating` with a "secret not found" event.
-3. **Matching names.** `hostKeySecret` is the exact Secret name, and the file
+3. **Matching names.** Name the Secret `<release>--host-key` to rely on the
+   default, or set `hostKeySecret` to whatever full name you used; the file
    name in `--from-file` is `ssh_host_ed25519_key`, which the chart looks for.
-4. **Remove `host-keys`** from your `secrets` list, if it's there, so the chart
+4. **Remove `host-key`** from your `secrets` list, if it's there, so the chart
    doesn't also make an unused Secret.
 5. **Restart after replacing the key yourself.** The chart can't see inside a
    Secret it didn't make, so it won't restart pods when it changes:
-   `kubectl -n <namespace> rollout restart deployment/<release>-test`.
+   `kubectl -n <namespace> rollout restart deployment/<release>--test`.
 
 Helm doesn't manage a Secret made this way, so `helm uninstall` leaves it, and
 the host key stays the same if you reinstall.
@@ -1442,10 +1456,10 @@ wherever that can work. The chart stops only on combinations that can't:
 
 **Table 17 — What overriding each `sshd` part does.**
 
-The install also stops if `hostKeySecret` is empty, if `rootAuthorizedKeys` has
-keys on a non-root pod (keys inherited from `deploymentDefaults.sshd` count too;
-set `rootAuthorizedKeys: []` on such a deployment), or if `sshd.users` is empty,
-has more than one user on a non-root pod, or has a user whose `name` isn't a Linux
+The install also stops if `rootAuthorizedKeys` has keys on a non-root pod (keys
+inherited from `deploymentDefaults.sshd` count too; set `rootAuthorizedKeys: []`
+on such a deployment), or if `sshd.users` is empty, has more than one user on a
+non-root pod, or has a user whose `name` isn't a Linux
 user name (or was read by YAML as true/false), is listed twice, is a generated
 system account or group (`root`, `_apt`, `nobody`, `sshd`, `tty`, `nogroup`; root
 logs in with `rootAuthorizedKeys`), resolves to a system uid (`42`, `100`, `65534`)
@@ -1552,7 +1566,7 @@ in the Deployment's `args`) before sshd:
 restarting it (`CrashLoopBackOff`). The reason is in its log:
 
 ```sh
-kubectl -n <namespace> logs deploy/<release>-<deployment>
+kubectl -n <namespace> logs deploy/<release>--<deployment>
 # sshd config check failed: passwordauthentication is 'yes', but the chart set 'no'
 #   The chart's sshd settings are in /etc/ssh/sshd_config.d/00-k8s.conf. Check that
 #   the image's /etc/ssh/sshd_config has an Include line for sshd_config.d, ...
@@ -1812,17 +1826,22 @@ installs apart. Objects are named from it:
 
 | Object | Name | Example (release `new-yankee-workshop`) |
 |---|---|---|
-| Deployment, PVC, ConfigMap, Secret | `<release>-<name>` | `new-yankee-workshop-test` |
-| Service | `serviceDefaults.name` pattern, default `{release}-{deployment}-{service}`, or the entry's `serviceName` | `new-yankee-workshop-test-ssh` |
-| PersistentVolume (local-path) | `<namespace>-<release>-<pvc>` (PVs aren't per-namespace) | `default-new-yankee-workshop-home` |
+| Deployment, PVC, ConfigMap, Secret | `<release>--<name>` | `new-yankee-workshop--test` |
+| Service | `serviceDefaults.name` pattern, default `{release}--{deployment}-{service}`, or the entry's `serviceName` | `new-yankee-workshop--test-ssh` |
+| PersistentVolume (local-path) | `<namespace>--<release>--<pvc>` (PVs aren't per-namespace) | `default--new-yankee-workshop--home` |
 | Container | the deployment entry's name | `test` |
+| Pod hostname (single-replica) | `<namespace>--<release>--<deployment>`, 63-char cap | `default--new-yankee-workshop--test` |
 
 **Table 23 — How each object is named, with examples for release `new-yankee-workshop`.**
 
 Entry names must be valid Kubernetes names — lowercase letters, digits and
 `-`, 63 characters or fewer — otherwise the chart stops with an error (the
 name is also used as a label value, which Kubernetes does not truncate).
-Keep the release name short too, since names become `<release>-<name>`.
+Keep the release name short too, since names become `<release>--<name>`.
+The pod hostname — the shell-prompt name on a single-replica deployment — is
+`<namespace>--<release>--<deployment>`, also a 63-character DNS label, so the
+namespace counts against that budget too: if it goes over 63 characters the
+install stops with a "shorten the name (or the release/namespace)" error.
 Quote names that
 YAML would read as something else: unquoted `on`, `off`, `yes`, `no`, `true`
 and `false` become true/false, so write `name: "on"`. The chart stops with an
@@ -1861,7 +1880,7 @@ There are other ways to switch something off, with different results:
 | `replicas: 0` in your values | stopped | kept | kept | until you change it |
 | remove the entry from `deployments` | deleted | deleted | kept (PVCs are in their own `pvcs` list) | until you add it back |
 | remove the PVC from `pvcs` too | deleted | deleted | PVC deleted; with most storage classes the data goes with it | permanent |
-| `kubectl scale deployment/<release>-<name> --replicas=0` | stopped | kept | kept | until a later `helm upgrade` or `helm rollback`, which may set it back |
+| `kubectl scale deployment/<release>--<name> --replicas=0` | stopped | kept | kept | until a later `helm upgrade` or `helm rollback`, which may set it back |
 
 **Table 24 — Ways to turn a deployment off, and what each keeps or deletes.**
 

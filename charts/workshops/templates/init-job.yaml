@@ -246,7 +246,7 @@ spec:
       volumes:
         - name: pvc
           persistentVolumeClaim:
-            {{- /* <release>-<pvc>, the name pvc.yaml gives this PVC */}}
+            {{- /* <release>--<pvc>, the name pvc.yaml gives this PVC */}}
             claimName: {{ include "workshops.resourceName" $ctx }}
     {{- end }}
   {{- end }}

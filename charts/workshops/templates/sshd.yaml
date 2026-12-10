@@ -16,8 +16,8 @@
 
   {{- /* only for deployments with sshd enabled */}}
   {{- if $sshd.enabled }}
-  {{- /* the generated sshd ConfigMap is named <release>-<deployment>-sshd. A user configMap named
-         "<deployment>-sshd" resolves to the same object name (configmap.yaml uses <release>-<name>),
+  {{- /* the generated sshd ConfigMap is named <release>--<deployment>-sshd. A user configMap named
+         "<deployment>-sshd" resolves to the same object name (configmap.yaml uses <release>--<name>),
          so the two ConfigMaps would collide at apply. Catch it here with a clear message. */}}
   {{- range $cm := $.Values.configMaps }}
     {{- if eq (include "workshops.resourceName" (dict "root" $ "name" (include "workshops.entryName" $cm))) $sshd.cmName }}
@@ -28,7 +28,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  {{- /* <release>-<deployment>-sshd; deployment.yaml mounts it by the same name */}}
+  {{- /* <release>--<deployment>-sshd; deployment.yaml mounts it by the same name */}}
   name: {{ $sshd.cmName }}
   labels:
     {{- /* full label set, indented 4 */}}

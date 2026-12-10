@@ -81,7 +81,7 @@ namespace, PVC or PV, and refuses it if the object has the label
 `workshops/protect: "true"`:
 
 ```
-$ kubectl delete pvc new-yankee-workshop-home
+$ kubectl delete pvc new-yankee-workshop--home
 Error from server (Forbidden): ... protected: remove the workshops/protect label before deleting
 ```
 
