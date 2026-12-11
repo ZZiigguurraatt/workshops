@@ -211,6 +211,13 @@ RUN echo 'source /usr/share/bash-completion/bash_completion'>>/etc/bash.bashrc
 RUN npm completion > /usr/share/bash-completion/completions/npm && \
     rustup completions bash cargo > /usr/share/bash-completion/completions/cargo
 
+# kubectl and helm don't ship a bash-completion file either (gh does, via its
+# apt package), so generate theirs the same way -- into the loader's
+# completions dir, named after the command, to lazy-load on first <TAB>.
+# Neither `completion bash` subcommand needs a running cluster.
+RUN helm completion bash > /usr/share/bash-completion/completions/helm && \
+    kubectl completion bash > /usr/share/bash-completion/completions/kubectl
+
 # configure fzf
 RUN echo 'source /usr/share/bash-completion/completions/fzf'>>/etc/bash.bashrc && \
     echo 'source /usr/share/doc/fzf/examples/key-bindings.bash'>>/etc/bash.bashrc
