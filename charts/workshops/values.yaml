@@ -237,7 +237,7 @@ deployments: []
 #         mountPath: /data
 #       - cache                # plain name: mounted at /media/cache
 #       - name: home
-#         mountPath: /home/ubuntu  # ~ in home's init.script = /home/ubuntu
+#         mountPath: /home/ubuntu  # init.script ~ (/pvc in its init Job) lands here
 #       - name: logs
 #         mountPath: /var/log/worker   # INSIDE the container: the app writes here...
 #         readOnly: false              # ...and the files land on worker-node-1's
@@ -316,8 +316,9 @@ deployments: []
 #   init:             a block of one-time PVC-setup settings, run by a per-PVC init Job
 #                     (one Job, not one per pod) before any deployment that mounts the
 #                     PVC starts. Omit it for a PVC that needs no setup. Keys under init::
-#     script:         shell script run ONCE, the first time the PVC is set up. ~ means
-#                     the PVC's mount point. The Job writes a marker in the PVC root,
+#     script:         shell script run ONCE, the first time the PVC is set up. The
+#                     Job mounts the PVC at /pvc and sets HOME=/pvc, so ~ means the
+#                     PVC's mount point. The Job writes a marker in the PVC root,
 #                     named free of chart/release/namespace so a reused PVC is still
 #                     recognised:
 #                       .pvc-init-started  written when the Job begins the init

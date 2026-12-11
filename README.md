@@ -1090,7 +1090,8 @@ there is no automatic re-run; applying it again takes a deliberate manual step
 (below). They are for one-time setup (skeleton files, ownership), not something
 that should repeat on every pod start.
 
-- **`init.script`**: a shell script, run **first**. `~` means the PVC's root.
+- **`init.script`**: a shell script, run **first**. The Job mounts the PVC
+  at `/pvc` and sets `HOME=/pvc`, so `~` in the script means the PVC's root.
 - **`init.chown`**: a numeric `"UID:GID"` (or just UID), or `true` to derive it
   from the PVC's home user; applied **second**: after the script (if any), the
   whole PVC is handed over with `chown -R`. The Job runs as **root** for this, so
