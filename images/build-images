@@ -1,24 +1,52 @@
 #!/bin/bash
 
 # build-images builds the toolbox base image and the dev-agent images
-# (opencode, pi, claude) layered on top of it, all tagged with one run tag.
+# (opencode, pi, claude) layered on top of it, and PUSHES each to a registry,
+# all tagged with one run tag.
+#
+# buildx is required and every run pushes -- there is no local-only build. Each
+# image is built and pushed in one step (buildx build --push), so its manifest
+# digest is computed by BuildKit from the content it built and is exactly the
+# digest the registry serves: the registry never supplies the digest, and a
+# rogue registry cannot swap content under it. That digest is what pods pin by,
+# so a pod gets the precise image built here. (No buildx, or no registry, is an
+# error -- see Requirements.)
+#
+# Why this combination (buildx AND push): it is the way to get a digest that is
+# produced LOCALLY by BuildKit -- never taken on the registry's word -- yet is
+# identical to what the registry serves, on ANY Docker, including OLDER setups
+# WITHOUT the containerd image store. The alternative (build locally, then
+# `docker push`) cannot give that on the legacy overlay2 store: a plain
+# `docker build` has no manifest digest at all until it is pushed, and even a
+# buildx `--load` is RE-SERIALIZED by the daemon at push (different compression /
+# media type) so its build-time digest would not match the pushed one. Either way
+# you are left reading the digest the REGISTRY reports back -- i.e. TRUSTING the
+# registry's hash for the value you pin pods to. Building and pushing with buildx
+# in one step sidesteps that: BuildKit computes the manifest digest from the
+# content it built and uploads those exact bytes, so the digest you pin is locally
+# produced (a rogue registry cannot substitute one) and needs no containerd image
+# store to be reliable.
 #
 # The run tag is derived from THIS working directory's git state (no remote
 # branches, no PRs): <branch>-<short-commit>, plus -dirty-<YYYYMMDDHHMMSS>
 # when tracked files are modified (untracked-only trees do not count).
 # Override it with --tag.
 #
-# Dependent images follow the base tag automatically: each dependent build
-# is passed --build-arg BASE_IMAGE / BASE_IMAGE_VERSION, which its
-# Dockerfile's `FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}` consumes. So one
-# run tags toolbox/opencode/pi/claude with the same tag and layers each
-# dependent on this run's base image.
+# Dependent images follow the base by TAG AND CONTENT DIGEST, not just the tag:
+# each dependent build is passed --build-arg BASE_IMAGE / BASE_IMAGE_VERSION /
+# BASE_IMAGE_DIGEST, which its Dockerfile's
+# `FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}${BASE_IMAGE_DIGEST}` consumes. The
+# base was just pushed, so the dependent's FROM resolves it BY DIGEST (verified)
+# -- the exact base built in this run, never a different image that merely
+# carries the tag. The summary at the end prints each image's tag AND digest,
+# ready to paste into a chart values.yaml (image.repository / image.tag /
+# image.digest) so pods pin by digest.
 #
 # Build graph (also the build order):
 #   toolbox   (FROM ubuntu:24.04, pinned by digest)
-#   |- opencode  (FROM toolbox:<tag>)
-#   |  \- claude  (FROM opencode:<tag>)
-#   \- pi         (FROM toolbox:<tag>)
+#   |- opencode  (FROM toolbox:<tag>@sha256:...)
+#   |  \- claude  (FROM opencode:<tag>@sha256:...)
+#   \- pi         (FROM toolbox:<tag>@sha256:...)
 #
 # Usage:
 #   ./build-images [options]
@@ -28,20 +56,41 @@
 #                 valid docker tag (unlike the derived tag, it is not coerced).
 #   --registry PREFIX
 #                 Name prefix for every image, overriding $REGISTRY. A trailing
-#                 slash is optional; pass '' for no registry.
-#   --tool CMD    Container CLI to use, overriding $CONTAINER_TOOL/$DOCKER. May
-#                 be multi-word, e.g. "sudo docker".
-#   --push        docker push each image after building (needs a registry).
+#                 slash is optional. REQUIRED: every run pushes, and with no
+#                 prefix an image would be toolbox:TAG, pushing to docker.io.
+#   --tool CMD    Container CLI to use, overriding $CONTAINER_TOOL/$DOCKER. Must
+#                 provide buildx. May be multi-word, e.g. "sudo docker".
 #   --no-cache    Pass --no-cache to every build.
 #   --dry-run     Print the build commands without running them.
 #   -h, --help    Show this help.
 #
+# Requirements:
+#   buildx        docker buildx must be available: the images are built and
+#                 pushed with `buildx build --push`, which is what makes the
+#                 printed digest BuildKit's own (not the registry's word). It is
+#                 an error if buildx is missing.
+#   a registry    --registry or $REGISTRY must be set, since every run pushes.
+#
+# To keep each image a plain single manifest with a stable, content-only digest,
+# the script passes --provenance=false when the buildx in use supports it (>= 0.10).
+# Without it, a container-driver builder attaches a provenance attestation that
+# embeds TIMESTAMPS and wraps the image in an index, so every run would produce a
+# new digest even when nothing changed. (On the legacy overlay2 image store the
+# docker driver records no attestations, so there the flag is a no-op; with the
+# containerd image store even the docker driver can add provenance by default, so
+# it matters there too.) An SBOM attestation (--sbom) is separate and off by
+# default. Note: --provenance=false removes the guaranteed per-run churn; a
+# no-change rebuild reuses its digest with a WARM cache. For a bit-identical digest
+# even on a cold cache or another machine, also pin timestamps (SOURCE_DATE_EPOCH)
+# and package versions -- beyond what this script does.
+#
 # Environment:
 #   CONTAINER_TOOL / DOCKER   Container CLI (default: docker; may be multi-word,
-#                             e.g. "sudo docker"). --tool overrides.
+#                             e.g. "sudo docker"). Must provide buildx. --tool
+#                             overrides.
 #   REGISTRY                  Default name prefix for every image, e.g.
 #                             `my.reg/myorg/`. A trailing slash is optional.
-#                             --registry overrides it.
+#                             --registry overrides it. Required.
 
 set -euo pipefail
 
@@ -112,7 +161,6 @@ is_valid_tag() {
 
 # Parse options.
 TAG=""
-PUSH=no
 NO_CACHE=no
 DRY_RUN=no
 while [ $# -gt 0 ]; do
@@ -121,16 +169,15 @@ while [ $# -gt 0 ]; do
       if [ $# -lt 2 ] || [ -z "${2-}" ]; then echo "--tag requires a value" >&2; exit 2; fi
       TAG="$2"; shift 2 ;;
     --registry)
-      if [ $# -lt 2 ]; then echo "--registry requires a value (use '' for no registry)" >&2; exit 2; fi
-      # '' is the supported "no registry" value, but a dash-leading value is a
-      # following option the parser would otherwise swallow (e.g. `--registry
-      # --push` setting REGISTRY=--push). A registry prefix never starts with '-'.
-      case "$2" in -*) echo "--registry needs a value, not the option '$2' (use '' for no registry)" >&2; exit 2 ;; esac
+      if [ $# -lt 2 ] || [ -z "${2-}" ]; then echo "--registry requires a value" >&2; exit 2; fi
+      # A dash-leading value is a following option the parser would otherwise
+      # swallow (e.g. `--registry --no-cache` setting REGISTRY=--no-cache). A
+      # registry prefix never starts with '-'.
+      case "$2" in -*) echo "--registry needs a value, not the option '$2'" >&2; exit 2 ;; esac
       REGISTRY="$2"; shift 2 ;;
     --tool)
       if [ $# -lt 2 ] || [ -z "${2-}" ]; then echo "--tool requires a value" >&2; exit 2; fi
       TOOL="$2"; shift 2 ;;
-    --push)     PUSH=yes; shift ;;
     --no-cache) NO_CACHE=yes; shift ;;
     --dry-run)  DRY_RUN=yes; shift ;;
     -h|--help)  usage; exit 0 ;;
@@ -138,19 +185,21 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Normalize the registry prefix to end with exactly one '/', so REGISTRY and
-# --registry both work with or without a trailing slash; empty stays empty.
-if [ -n "$REGISTRY" ]; then REGISTRY="${REGISTRY%/}/"; fi
-
-# A push needs a registry. With no prefix an image is just `toolbox:TAG`, and
-# `docker push toolbox:TAG` targets docker.io/library/toolbox -- Docker Hub's
-# official-images namespace, never what's intended -- so refuse --push with no
-# registry instead of pushing to the wrong place. Fires even under --dry-run:
-# there is nothing useful to preview about a push that must not happen.
-if [ "$PUSH" = yes ] && [ -z "$REGISTRY" ]; then
-  echo "--push needs a registry: pass --registry PREFIX or set \$REGISTRY (an empty registry would push to docker.io/library/<name>)" >&2
+# A registry is required: every run pushes, and with no prefix an image is just
+# `toolbox:TAG`, which `docker push` targets at docker.io/library/toolbox --
+# Docker Hub's official-images namespace, never what's intended. Checked FIRST
+# (before normalizing below) so an empty prefix is rejected here rather than
+# normalized into "/". Fires even under --dry-run: a push with no registry must
+# not be previewed as if valid.
+if [ -z "$REGISTRY" ]; then
+  echo "a registry is required (every run pushes): pass --registry PREFIX or set \$REGISTRY (an empty registry would push to docker.io/library/<name>)" >&2
   exit 2
 fi
+
+# Normalize the registry prefix to end with exactly one '/', so REGISTRY and
+# --registry both work with or without a trailing slash. REGISTRY is non-empty
+# here (the required check above exited otherwise), so no empty-guard is needed.
+REGISTRY="${REGISTRY%/}/"
 
 # Resolve the repo root from the script's own location, so it runs from any CWD.
 # The build context is the images/ dir (DF_DIR), so toolbox's `COPY keys/...`
@@ -174,61 +223,140 @@ fi
 # $CONTAINER_TOOL / $DOCKER / --tool all feed $TOOL.
 read -ra TOOL_CMD <<< "$TOOL"
 
-# Prefer `buildx build --load` for BuildKit's cleaner output and to load the
-# image into the local store; fall back to plain `build` when the tool has no
-# `buildx` subcommand (e.g. podman, or docker without the buildx plugin, or a
-# tool that is not installed). Probed once -- `buildx version` just prints a
+# buildx is required. The images are built and pushed with `buildx build --push`,
+# so BuildKit computes each manifest digest locally and uploads those exact bytes
+# -- the digest never comes from the registry. `buildx version` just prints a
 # version, so its exit code tells us whether buildx is available.
-if "${TOOL_CMD[@]}" buildx version >/dev/null 2>&1; then
-  BUILD_CMD=(buildx build --load)
-else
-  BUILD_CMD=(build)
+if ! "${TOOL_CMD[@]}" buildx version >/dev/null 2>&1; then
+  echo "buildx is required but '${TOOL_CMD[*]} buildx' is not available: install the docker buildx plugin, or point --tool at a CLI that has buildx" >&2
+  exit 2
+fi
+BUILD_CMD=(buildx build --push)
+
+# Suppress provenance attestations when this buildx supports the flag. A provenance
+# attestation records build metadata INCLUDING TIMESTAMPS and wraps the image in an
+# index, and it is regenerated on every build (even a full cache hit), so with it on
+# EVERY run produces a new top-level digest even when the image content is unchanged
+# -- a fresh image, and a fresh digest to pin, every time. --provenance=false keeps
+# each image a plain single manifest whose digest depends only on content, so a
+# no-change rebuild (warm cache) reuses the same digest. Probed, not assumed:
+# --provenance exists only in buildx >= 0.10, so on an older buildx the flag is
+# omitted (there is no provenance to suppress there anyway). On the legacy overlay2
+# image store the docker driver records no attestations, so the flag is a no-op
+# there; it matters on container-driver builders and on a docker driver using the
+# containerd image store, which can add provenance by default.
+if "${TOOL_CMD[@]}" buildx build --help 2>/dev/null | grep -q -- '--provenance'; then
+  BUILD_CMD+=(--provenance=false)
 fi
 
-# build <name> <dockerfile> [<base-name> <base-version>]
+# DIGESTS maps an image name -> its manifest digest ("sha256:..."), read from the
+# build's --metadata-file. Because buildx pushes directly, this digest is both
+# BuildKit's own (computed from the built content, not taken from the registry)
+# and exactly what the registry serves. Used to pin each dependent's FROM to the
+# base built in this run, and printed in the summary.
+declare -A DIGESTS=()
+
+# META_FILE is the current build's metadata temp file; the EXIT trap removes it
+# if a build fails partway (build() also removes it on the normal path).
+META_FILE=""
+trap 'if [ -n "${META_FILE:-}" ]; then rm -f "$META_FILE"; fi' EXIT
+
+# build <name> <dockerfile> [<base-name> <base-version> <base-digest>]
+#
+# <base-digest>, when non-empty, is the base image's manifest digest
+# ("sha256:..."). The dependent build is pinned to it with
+# --build-arg BASE_IMAGE_DIGEST=@<digest>, so the Dockerfile's
+# FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}${BASE_IMAGE_DIGEST} becomes
+# base:<tag>@sha256:... -- resolved from the registry (the base was just pushed)
+# BY DIGEST, i.e. the exact base built in this run.
+#
+# The build pushes and writes a --metadata-file; this reads the pushed manifest
+# digest back out of it into DIGESTS[<name>] (to pin the next layer and to print
+# in the summary).
 build() {
-  local name="$1" df="$2" base_name="${3-}" base_ver="${4-}"
+  local name="$1" df="$2" base_name="${3-}" base_ver="${4-}" base_digest="${5-}"
   local image="${REGISTRY}${name}:${TAG}"
-  # BUILD_CMD is `buildx build --load` when buildx is available, else plain
-  # `build` (chosen once, above). The buildx `--load` puts the image in the
-  # local store so the next layer's FROM can find it (default builder shares
-  # the docker image store); plain `build` loads locally anyway.
   local args=("${BUILD_CMD[@]}")
   if [ "$NO_CACHE" = yes ]; then args+=(--no-cache); fi
+  # A dependent (opencode/pi/claude) has a base to pin, passed as build-args; the
+  # base image (toolbox) has none, so it gets no BASE_IMAGE build-args.
   if [ -n "$base_name" ]; then
     args+=(--build-arg "BASE_IMAGE=${base_name}" \
            --build-arg "BASE_IMAGE_VERSION=${base_ver}")
-    print "Building ${image} (FROM ${base_name}:${base_ver})"
+    # base_digest is set whenever not doing a dry run: the base was built by an
+    # EARLIER build() call that captured its digest into DIGESTS (or aborted -- a
+    # build that yields no digest aborts, see the check below).
+    if [ -n "$base_digest" ]; then
+      args+=(--build-arg "BASE_IMAGE_DIGEST=@${base_digest}")
+      print "Building and pushing ${image} (FROM ${base_name}:${base_ver}@${base_digest})"
+    else
+      # tag-only: only under --dry-run (nothing built, so base_digest empty).
+      print "Building and pushing ${image} (FROM ${base_name}:${base_ver})"
+    fi
   else
-    print "Building ${image}"
+    # base image (toolbox): FROM ubuntu, pinned by digest in its own Dockerfile,
+    # so there is no parameterized base and no BASE_IMAGE build-args.
+    print "Building and pushing ${image}"
   fi
+  # Capture the pushed manifest digest from a metadata file. It is removed at the
+  # end of build() below; the EXIT trap removes it only if the script exits before
+  # then (a failed build, or the no-digest abort). sed, not jq, to keep the
+  # dependency footprint the same here.
+  META_FILE="$(mktemp)"
+  args+=(--metadata-file "$META_FILE")
   args+=(-t "$image" -f "$df" "$DF_DIR")
   run "${TOOL_CMD[@]}" "${args[@]}"
-  if [ "$PUSH" = yes ]; then run "${TOOL_CMD[@]}" push "$image"; fi
+  if [ "$DRY_RUN" = no ]; then
+    local d
+    d="$(sed -n 's/.*"containerimage\.digest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$META_FILE" 2>/dev/null | head -n1)"
+    # Each build pushes with buildx and must yield a manifest digest. If it does
+    # not, the whole point -- pinning dependents and pods by that digest -- cannot
+    # hold, so abort loudly rather than silently layer the next image on a tag-only
+    # FROM (which would trust whatever the registry serves at that tag).
+    if [ -z "$d" ]; then
+      echo "build-images: no manifest digest in the buildx metadata for ${image} (expected a 'containerimage.digest' from 'buildx build --push --metadata-file'); cannot pin by digest -- aborting" >&2
+      exit 1
+    fi
+    DIGESTS["$name"]="$d"
+  fi
+  rm -f "$META_FILE"; META_FILE=""
   return 0
 }
 
-print "Run tag: ${TAG}${REGISTRY:+  (registry prefix: ${REGISTRY})}"
+print "Run tag: ${TAG}  (registry prefix: ${REGISTRY})"
 
+# Each dependent is pinned to the digest of the base built and pushed just above.
 build toolbox  "$DF_DIR/toolbox.Dockerfile"
-build opencode "$DF_DIR/opencode.Dockerfile" "${REGISTRY}toolbox"  "$TAG"
-build pi       "$DF_DIR/pi.Dockerfile"       "${REGISTRY}toolbox"  "$TAG"
-build claude   "$DF_DIR/claude.Dockerfile"   "${REGISTRY}opencode" "$TAG"
+build opencode "$DF_DIR/opencode.Dockerfile" "${REGISTRY}toolbox"  "$TAG" "${DIGESTS[toolbox]-}"
+build pi       "$DF_DIR/pi.Dockerfile"       "${REGISTRY}toolbox"  "$TAG" "${DIGESTS[toolbox]-}"
+build claude   "$DF_DIR/claude.Dockerfile"   "${REGISTRY}opencode" "$TAG" "${DIGESTS[opencode]-}"
 
 # blank lines to set the summary apart from the verbose build output above
-echo 
+echo
 echo
 echo "========================================================"
 print ""
-print "Done. Built:"
+print "Done. Built and pushed:"
 print ""
-# per image: the full ref, plus repo and tag printed separately for easy copy-paste
-# (e.g. straight into a values.yaml image.repository / image.tag)
+# per image: the full ref (repo:tag@digest), then the values.yaml image fields --
+# repository, tag, digest -- laid out ready to paste under a deployment's image:
+# so pods pull this exact build by digest.
 for n in toolbox opencode pi claude; do
-  print "  ${REGISTRY}${n}:${TAG}"
-  print "    repo: ${REGISTRY}${n}"
-  print "    tag:  ${TAG}"
+  d="${DIGESTS[$n]-}"
+  if [ -n "$d" ]; then
+    print "  ${REGISTRY}${n}:${TAG}@${d}"
+  else
+    print "  ${REGISTRY}${n}:${TAG}"
+  fi
+  print "    image:"
+  print "      repository: ${REGISTRY}${n}"
+  print "      tag: \"${TAG}\""
+  if [ -n "$d" ]; then print "      digest: ${d}"; fi
   print ""
 done
+if [ "$DRY_RUN" = yes ]; then
+  print "(--dry-run: nothing was built or pushed, so no digests are shown.)"
+  print ""
+fi
 echo "========================================================"
 echo

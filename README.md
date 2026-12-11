@@ -60,6 +60,7 @@ they do.
 - [Installing, upgrading, uninstalling](#installing-upgrading-uninstalling)
 - [Images and pull policy](#images-and-pull-policy)
 - [Building the included images](#building-the-included-images)
+  - [Digests and pinning pods to an exact build](#digests-and-pinning-pods-to-an-exact-build)
 - [Services and ports](#services-and-ports)
 - [Network egress](#network-egress)
   - [Locking an agent down](#locking-an-agent-down)
@@ -321,28 +322,60 @@ tag and digest, then puts it back together:
   key and typos like `repositry:` or `pullpolicy:`. Check the result with
   `helm template` (see [Checking values](#checking-values)).
 
+**Pinning by digest.** A `digest` pins the pod to one exact image build, so a
+later retag can't change what runs. It combines with `tag` just as `repository`
+does — keep the tag for readability and add the digest to pin:
+
+```yaml
+deployments:
+  - name: web
+    image:
+      repository: ghcr.io/acme/toolbox
+      tag: "main-abc1234"      # informational / human-readable
+      digest: sha256:9f2e…     # what's actually pulled — pins this exact build
+```
+
+Kubernetes resolves the digest, so `web` ignores the tag later moving to other
+content. The separate `digest` field is one way; you can instead fold the whole
+reference into the `repository` **string** — the chart splits off a trailing
+`:tag` and `@digest`, so these two are equivalent:
+
+```yaml
+image: {repository: ghcr.io/acme/toolbox, tag: "main-abc1234", digest: sha256:9f2e…}
+image: {repository: "ghcr.io/acme/toolbox:main-abc1234@sha256:9f2e…"}
+```
+
+The reference still goes **inside** the map, in `repository`: `image` itself must
+be a map, so a bare `image: ghcr.io/acme/toolbox@sha256:…` errors (put it in
+`repository`). And **don't** put a digest in `tag` — `tag` is a plain tag
+(everything after the `:`), so a digest there just makes a broken reference.
+`build-images` prints the `repository` / `tag` / `digest` for each image it
+builds; see
+[Digests and pinning pods to an exact build](#digests-and-pinning-pods-to-an-exact-build).
+
 ## Building the included images
 
 The deployments above run container images — by default `toolbox:latest`
 (see [Images and pull policy](#images-and-pull-policy)). Those images are
 built from the Dockerfiles in `images/`, and the `images/build-images`
-script builds them all in one run, from the current working directory (it
-does not fetch remote branches or PRs):
+script builds **and pushes** them all in one run, from the current working
+directory (it does not fetch remote branches or PRs). It requires `docker
+buildx` and a registry, and every run pushes:
 
 ```sh
-./images/build-images                 # build every image with a derived tag
-./images/build-images --tag dev       # tag every image `dev` (must be a valid tag)
-./images/build-images --registry my.reg/acme/ --push   # push to my.reg/acme/
-./images/build-images --dry-run       # print the build commands only
+./images/build-images --registry my.reg/acme/            # build + push every image, derived tag
+./images/build-images --registry my.reg/acme/ --tag dev  # ...tagged `dev` (must be a valid tag)
+REGISTRY=my.reg/acme/ ./images/build-images              # registry via the environment
+./images/build-images --registry my.reg/acme/ --dry-run  # print the build commands only
 ```
 
 Four images are built, each layered on the one before it:
 
 ```
 toolbox   (FROM ubuntu:24.04, pinned by digest)
-├── opencode   (FROM toolbox)
-│   └── claude  (FROM opencode)
-└── pi          (FROM toolbox)
+├── opencode   (FROM toolbox:<tag>@sha256:…)
+│   └── claude  (FROM opencode:<tag>@sha256:…)
+└── pi          (FROM toolbox:<tag>@sha256:…)
 ```
 
 | Image | Built from | What it is for |
@@ -354,41 +387,91 @@ toolbox   (FROM ubuntu:24.04, pinned by digest)
 
 **Table 2 — The four images and what each one adds.**
 
-**One tag per run, and the dependents follow it.** Each run derives a single
-tag from this working directory's git state and tags every image with it:
-`<branch>-<short-commit>`, plus `-dirty-<timestamp>` when tracked files are
-modified (untracked files don't count). `--tag` overrides it, but an explicit
-`--tag` must be a valid docker tag (it is rejected otherwise); the derived tag
-is coerced to a valid one. The dependent images don't hard-code the base tag —
-their `FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}` is filled in by the script with
-the `toolbox` (or `opencode`) image built in the same run. So a rebuild
-layers each agent on the base built beside it, never a stale `toolbox:latest`.
+**One tag per run, and the dependents follow it — by tag *and* digest.** Each
+run derives a single tag from this working directory's git state and tags every
+image with it: `<branch>-<short-commit>`, plus `-dirty-<timestamp>` when tracked
+files are modified (untracked files don't count). `--tag` overrides it, but an
+explicit `--tag` must be a valid docker tag (it is rejected otherwise); the
+derived tag is coerced to a valid one. The dependent images don't hard-code the
+base — their `FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}${BASE_IMAGE_DIGEST}` is
+filled in by the script with the `toolbox` (or `opencode`) image built in the
+same run, pinned to that base's **content digest** (`FROM base:<tag>@sha256:…`),
+not just its tag. So a rebuild layers each agent on the exact base built beside
+it, never a different image that merely carries the same tag. See
+[Digests and pinning pods to an exact build](#digests-and-pinning-pods-to-an-exact-build).
 
 **Before the first build, add the signing keys.** `toolbox` installs gh,
 helm and kubectl from their apt repositories using keys committed under
 `images/keys/`. Populate that directory once as `images/keys/README.md`
 describes, or the `toolbox` build fails at its `COPY keys/…` step.
 
-The build uses `docker buildx build --load` for BuildKit's cleaner output when
-the tool has `buildx`, and falls back to plain `build` otherwise (e.g. podman).
+**buildx and a registry are required, and every run pushes.** Each image is
+built and pushed in one step with `docker buildx build --push`. That is
+deliberate: it yields a digest BuildKit computes **locally** from the content it
+built — never taken on the registry's word — yet is exactly what the registry
+serves. The alternative (build locally, then `docker push`) can't give that on
+the common **legacy overlay2** image store: a plain `docker build` has no manifest
+digest until it's pushed, and even a buildx `--load` is re-serialized by the
+daemon at push, so you'd be left **trusting the digest the registry reports
+back**. Building and pushing with buildx in one step avoids that and needs no
+containerd image store, so the digest you pin pods to is reliable and a rogue
+registry can't substitute it. The script also passes `--provenance=false` (when
+your buildx supports it) so each image is a plain single manifest with a stable,
+content-only digest — otherwise a provenance attestation's timestamps would hand
+you a new digest on every run even when nothing changed.
 
 Options and environment variables:
 
 - `--tag TAG` — tag every image `TAG` instead of the derived tag. `TAG` must be
   a valid docker tag (the derived tag is coerced; `--tag` is not).
 - `--registry PREFIX` — name prefix for every image, overriding `$REGISTRY`; a
-  trailing slash is optional, and `''` means no registry.
+  trailing slash is optional. **Required** (every run pushes): without it an
+  image would be `toolbox:TAG`, pushing to `docker.io/library`.
 - `--tool CMD` — container CLI to use, overriding `$CONTAINER_TOOL`/`$DOCKER`;
-  may be multi-word, e.g. `sudo docker`.
-- `--push` — `docker push` each image after building. Needs a registry: the
-  destination comes from the image name (set via `REGISTRY`/`--registry`), not
-  from `docker login`.
+  must provide buildx; may be multi-word, e.g. `sudo docker`.
 - `--no-cache` — pass `--no-cache` to every build.
 - `--dry-run` — print the build commands without running them.
 - `REGISTRY=…` — default name prefix for every image, e.g. `ghcr.io/you/` (a
-  trailing slash is optional); `--registry` overrides it.
-- `CONTAINER_TOOL=…` / `DOCKER=…` — container CLI (default `docker`; may be
-  multi-word). `--tool` overrides.
+  trailing slash is optional); `--registry` overrides it. Required.
+- `CONTAINER_TOOL=…` / `DOCKER=…` — container CLI (default `docker`; must provide
+  buildx; may be multi-word). `--tool` overrides.
+
+**Requirements:** `docker buildx` must be available (the images are built and
+pushed with `buildx build --push`), and a registry must be set (`--registry` or
+`$REGISTRY`), since every run pushes. Missing either is an error.
+
+### Digests and pinning pods to an exact build
+
+A tag is a moving label — `toolbox:main-abc1234` can be rebuilt and repushed to
+point at different content tomorrow. A **digest** (`sha256:…`) names the exact
+image content, so a pod that pins one always pulls the same build. Every run of
+`build-images` records each image's manifest digest and prints it in the final
+summary next to the tag, laid out ready to paste under a deployment's `image:`:
+
+```
+  ghcr.io/acme/toolbox:main-abc1234@sha256:9f2e…
+    image:
+      repository: ghcr.io/acme/toolbox
+      tag: "main-abc1234"
+      digest: sha256:9f2e…
+```
+
+Copy `repository` / `tag` / `digest` into a deployment (see
+[Images and pull policy](#images-and-pull-policy)) and the pod pulls that exact
+build, immune to the tag later moving. The digest goes in the `digest` field,
+**never** in `tag` (which is parsed as a plain tag).
+
+Because the images are built and pushed with `buildx build --push`, that digest
+is **computed locally by BuildKit** from the content it built (not taken from the
+registry) and is exactly what the registry serves — so it is trustworthy to pin
+even against a registry you don't fully control, and a rogue registry can't
+substitute content under it (a node pulling by digest re-verifies the bytes
+against it, so substitution is caught there too). This holds on any Docker, with
+no containerd image store required.
+
+The dependent images inherit the same guarantee: each is pinned to its base's
+digest (`FROM base:<tag>@sha256:…`), so `opencode`/`pi`/`claude` layer on the
+exact `toolbox`/`opencode` built in the same run.
 
 ## Services and ports
 

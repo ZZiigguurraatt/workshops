@@ -15,8 +15,14 @@
 #                                            deploymentDefaults.replicas
 #   image:         map {repository, tag, digest, pullPolicy}; fields left out
 #                  come from the default.        deploymentDefaults.image
-#                  repository can be a full "repo:tag"; a non-empty tag then
-#                  replaces its tag, so {tag: "2.1"} changes just the tag.
+#                  repository can be a full "repo:tag", or carry a digest too as
+#                  "repo:tag@sha256:..." / "repo@sha256:..."; a non-empty tag
+#                  replaces a tag in repository ({tag: "2.1"} changes just the
+#                  tag) and a non-empty digest likewise replaces a digest in
+#                  repository (an empty tag/digest keeps repository's). digest
+#                  ("sha256:...") pins the exact build: put a hash in digest (or
+#                  the @sha256:... in repository), NEVER in tag. build-images
+#                  prints each image's digest to paste here.
 #   command:       list, replaces the image's ENTRYPOINT
 #                                            deploymentDefaults.command
 #   args:          list, replaces the image's CMD
@@ -564,13 +570,19 @@ deploymentDefaults:
                        # [] (default) = none. A Service is reached via its BACKEND pods, so
                        # even a public LoadBalancer/externalIPs Service needs this -- world
                        # does NOT reach it. Narrow ports or you allow every backend port.
-  # repository can be a full "repo:tag"; keep tag "" unless you want it to
-  # replace that tag. README "Images and pull policy". toolbox:latest must be
-  # in a registry your nodes can pull from (without a registry prefix, that's
-  # Docker Hub) or already on the nodes.
+  # repository can be a full "repo:tag", or carry a digest too as
+  # "repo:tag@sha256:..." / "repo@sha256:..."; keep tag "" unless you want it to
+  # replace that tag. A non-empty digest likewise replaces a digest in repository.
+  # A digest ("sha256:...") pins the exact build and goes in digest (or the
+  # @sha256:... in repository), never in tag; build-images prints each image's
+  # digest to paste here.
+  # README "Images and pull policy". toolbox:latest must be in a registry your
+  # nodes can pull from (without a registry prefix, that's Docker Hub) or
+  # already on the nodes.
   image:
     repository: toolbox:latest
-    tag: ""
+    tag: ""            # non-empty replaces the tag written in repository
+    digest: ""         # non-empty replaces the digest written in repository
     pullPolicy: IfNotPresent
   # image for the small wait-gate init container a pod gets for each PVC it mounts
   # that has an init.script or init.chown; it only polls the init marker, so it needs

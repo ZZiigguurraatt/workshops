@@ -5,11 +5,15 @@
 # and use it for either claude code or opencode connected to a claude
 # subscription
 # base image is parameterized so build-images can pin it to the
-# opencode tag built in the same run (defaults to opencode:latest for a
-# plain `docker build`).
+# opencode image built in the same run -- by tag AND by content digest.
+# BASE_IMAGE_DIGEST is "@sha256:..." (note the leading @) when build-images
+# passes the opencode digest, so the FROM becomes opencode:<tag>@sha256:...,
+# the same tag+digest form toolbox uses to pin ubuntu. Empty by default, so
+# a plain `docker build` is still FROM opencode:latest.
 ARG BASE_IMAGE=opencode
 ARG BASE_IMAGE_VERSION=latest
-FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}
+ARG BASE_IMAGE_DIGEST=
+FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}${BASE_IMAGE_DIGEST}
 
 
 ###############################################
