@@ -1113,7 +1113,7 @@ pvcs:
       chown: true          # applied second: chown -R to alice (derived from her homePVC)
       script: |            # runs first (as root, since this PVC also has init.chown)
         touch ~/.hushlogin
-        cp /etc/skel/.bashrc ~/
+        cp /etc/skel/.bashrc /etc/skel/.profile ~/
 ```
 
 (A **non-root** pod's home needs no `init.chown`: the pod's `fsGroup` — equal to

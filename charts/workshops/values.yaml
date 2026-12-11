@@ -394,7 +394,7 @@ pvcs: []
 #       script: |
 #         touch ~/.sudo_as_admin_successful
 #         touch ~/.hushlogin
-#         cp /etc/skel/.bashrc ~/
+#         cp /etc/skel/.bashrc /etc/skel/.profile ~/
 #
 #   - name: alice-home              # home folder for the ROOT sshd example (admin)
 #     size: 2Gi
@@ -408,7 +408,7 @@ pvcs: []
 #       script: |              # runs once as the mounting deployment's user (its runAsUser)
 #         touch ~/.sudo_as_admin_successful
 #         touch ~/.hushlogin
-#         cp /etc/skel/.bashrc ~/
+#         cp /etc/skel/.bashrc /etc/skel/.profile ~/
 #
 #   # local-path PVC: the data lives in a directory on one node's disk.
 #   # Host path vs container path, node pinning: README "Local-path volumes"
