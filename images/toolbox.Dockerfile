@@ -219,6 +219,21 @@ RUN echo 'source /usr/share/bash-completion/completions/fzf'>>/etc/bash.bashrc &
 RUN echo 'alias bat="batcat -n"'>>/etc/bash.bashrc && \
     echo 'alias ll="ls -alFh"'>>/etc/bash.bashrc
 
+# put the Go and Rust per-user install dirs on PATH for every interactive
+# shell. `go install` drops binaries in $HOME/go/bin (GOPATH defaults to
+# $HOME/go, GOBIN to $GOPATH/bin) and `cargo install` in $HOME/.cargo/bin
+# (CARGO_HOME is left unset above, so cargo uses each user's own ~/.cargo).
+# Neither the apt Go/Rust packages nor our rustup setup adds these to PATH.
+# This goes in /etc/bash.bashrc -- image-global and re-read by every
+# interactive bash (login shells source it via /etc/profile; non-login ones
+# like tmux panes and `kubectl exec -- bash` read it directly) -- rather than
+# /etc/skel/.profile, which is copied into a home PVC once and would miss
+# already-provisioned homes on a rebuild. Single-quoted so $HOME/$PATH are
+# written literally and expand when bash sources the file. Re-sourcing down a
+# shell chain prepends these again, so $PATH may list them more than once;
+# that is harmless (add a `case` dedup guard if it ever matters).
+RUN echo 'export PATH="$HOME/go/bin:$HOME/.cargo/bin:$PATH"'>>/etc/bash.bashrc
+
 # Retain a much larger bash history than Ubuntu's 1000/2000-line default. Both
 # rc files ship HISTSIZE=1000 / HISTFILESIZE=2000 uncommented, and we raise
 # them in each:
