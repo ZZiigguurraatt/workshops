@@ -219,6 +219,26 @@ RUN echo 'source /usr/share/bash-completion/completions/fzf'>>/etc/bash.bashrc &
 RUN echo 'alias bat="batcat -n"'>>/etc/bash.bashrc && \
     echo 'alias ll="ls -alFh"'>>/etc/bash.bashrc
 
+# Retain a much larger bash history than Ubuntu's 1000/2000-line default. Both
+# rc files ship HISTSIZE=1000 / HISTFILESIZE=2000 uncommented, and we raise
+# them in each:
+#   - /etc/skel/.bashrc  (from the bash pkg): the template each login user's
+#     ~/.bashrc is seeded from, copied into the home PVC by its init Job.
+#   - /root/.bashrc      (from base-files):   root's own shell.
+# NOTE: Editing /etc/skel only reaches login users whose home PVC is set up
+# after this image ships (an already-provisioned home keeps its copy).
+# The grep before/after each sed is a guard: if we bump the ubuntu base image
+# and the new image's bash files no longer have these lines, "|| exit 1" fails
+# the build so we find out, instead of sed silently changing nothing.
+RUN for f in /etc/skel/.bashrc /root/.bashrc; do \
+        grep -q 'HISTSIZE='     "$f" || exit 1; \
+        grep -q 'HISTFILESIZE=' "$f" || exit 1; \
+        sed -i '/HISTSIZE=/cHISTSIZE=1000000'         "$f" || exit 1; \
+        sed -i '/HISTFILESIZE=/cHISTFILESIZE=2000000' "$f" || exit 1; \
+        grep -qx 'HISTSIZE=1000000'     "$f" || exit 1; \
+        grep -qx 'HISTFILESIZE=2000000' "$f" || exit 1; \
+    done
+
 # install continuous-ssh (xssh) from source at a pinned commit.
 # NOTE: continuous-ssh has no Debian package release published, so
 # it is not available via `apt install` and must be built from
